@@ -8,7 +8,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/alexbespik/Ram-Anti-Slop-RAS"
 description = "Read-only system monitor for Apple Silicon"
-exclude = ["archive/", ".tools/"]
+exclude = ["archive/", ".tools/", "ENGINEERING_REPORT.md"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -34,6 +34,22 @@ fn invalid_arguments_fail_without_emitting_a_snapshot() {
 }
 
 #[test]
+fn invalid_arguments_cannot_control_the_terminal() {
+    let input = "bad\x1b[2J\r\n\u{202e}name";
+    for args in [&[input][..], &["menu", "--indicators", input]] {
+        let output = ras(args);
+        assert_eq!(output.status.code(), Some(2));
+        let message = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(message.contains("bad"));
+        assert!(
+            !message
+                .trim_end()
+                .contains(['\x1b', '\r', '\n', '\u{202e}'])
+        );
+    }
+}
+
+#[test]
 fn watch_produces_independent_json_lines_and_real_rate_history() {
     let output = ras(&[
         "--json",

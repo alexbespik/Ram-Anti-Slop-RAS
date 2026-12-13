@@ -2,7 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --locked --release
-app=target/release/RAS.app
+# Never sign or archive leftovers (or follow links) in a previous bundle.
+stage=$(mktemp -d target/release/.ras.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+app=$stage/RAS.app
 contents=$app/Contents
 mkdir -p "$contents/MacOS" "$contents/Resources"
 cp target/release/ras "$contents/MacOS/ras"
@@ -21,7 +24,7 @@ cat > "$contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 cargo metadata --locked --offline --filter-platform aarch64-apple-darwin --format-version 1 |
-  /usr/bin/python3 -c '
+  /usr/bin/python3 -I -c '
 import json, pathlib, sys
 for pkg in json.load(sys.stdin)["packages"]:
     if not pkg["source"]: continue
@@ -36,4 +39,9 @@ for pkg in json.load(sys.stdin)["packages"]:
 ' > "$contents/Resources/ThirdPartyNotices.txt"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"
-/usr/bin/ditto -c -k --keepParent "$app" target/release/RAS.zip
+/usr/bin/ditto -c -k --keepParent --norsrc --noextattr "$app" "$stage/RAS.zip"
+if [[ -e target/release/RAS.app || -L target/release/RAS.app ]]; then
+    mv target/release/RAS.app "$stage/previous.app"
+fi
+mv "$app" target/release/RAS.app
+mv -fh "$stage/RAS.zip" target/release/RAS.zip

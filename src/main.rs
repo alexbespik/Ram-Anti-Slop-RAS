@@ -21,7 +21,7 @@ Usage: ras [command] [options]
   top                 Interactive dashboard; c/m/r sort, space pause, q quit
   menu  desktop       Native status indicators, optional desktop panel
   --indicators LIST   Menu items: ram,cpu,gpu,temp,power,battery,net
-  --json              JSON lines; all modules unless a command is selected
+  --json              JSON lines; includes process names/PIDs unless scoped
   --explain           Memory formulas and source guide
   --reserve GiB       Planning margin (default 3, minimum 0)
   --watch seconds     Refresh interval (0.1 to 86400 seconds)
@@ -134,7 +134,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                         };
                         Topic::Full
                     }
-                    _ => return Err(format!("unknown argument: {flag}; see ras --help")),
+                    _ => return Err(format!("unknown argument: {flag:?}; see ras --help")),
                 });
             }
         }

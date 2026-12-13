@@ -123,7 +123,7 @@ impl Collector {
                 ))
             });
             interfaces.push(Interface {
-                name: String::from_utf8_lossy(name).into_owned(),
+                name: crate::process::safe_name(name),
                 up: link.ifmd_flags & libc::IFF_UP as u32 != 0,
                 loopback: link.ifmd_flags & libc::IFF_LOOPBACK as u32 != 0,
                 rx_bytes,

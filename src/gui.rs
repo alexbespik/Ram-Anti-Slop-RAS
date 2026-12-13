@@ -26,7 +26,7 @@ pub fn selection(list: &str) -> Result<u32, String> {
         let i = ITEMS
             .iter()
             .position(|&(id, _)| id == name)
-            .ok_or_else(|| format!("unknown indicator: {name}"))?;
+            .ok_or_else(|| format!("unknown indicator: {name:?}"))?;
         mask |= 1 << i;
     }
     Ok(mask)

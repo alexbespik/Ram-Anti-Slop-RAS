@@ -151,7 +151,8 @@ impl Collector {
             };
             out.health_condition = ps
                 .text("BatteryHealthCondition")
-                .or_else(|| ps.text("BatteryHealth"));
+                .or_else(|| ps.text("BatteryHealth"))
+                .map(|s| crate::process::safe_name(s.as_bytes()));
             out.temperature_c = ps.integer("Temperature").map(|v| v as f64);
         }
         if let Some(b) = battery_properties() {

@@ -251,5 +251,6 @@ mod tests {
     #[test]
     fn names_cannot_emit_terminal_commands() {
         assert_eq!(safe_name(b"abc\x1b[2J\r\n\xc2\x9b"), "abc?[2J???");
+        assert_eq!(safe_name("a\0b\u{202e}c".as_bytes()), "a?b?c");
     }
 }

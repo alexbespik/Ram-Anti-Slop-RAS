@@ -19,6 +19,8 @@ Build `cargo build --locked --release`; run `./target/release/ras`. Requires mac
 
 Use `--watch` for a selectable interval (0.1–86400 seconds). Streams start immediately with unavailable deltas. One-shot rate commands collect a short baseline; the default overview avoids this delay. Text and JSON streams are for scripts; `top` updates in place.
 
+**Privacy:** `ras --json` includes process names, PIDs, GPU clients, interface names and device measurements. Prefer `ras mem --json` for memory reports. Inspect logs before sharing. See [AUDIT.md](AUDIT.md) for private API and distribution limits.
+
 ## How to read it
 
 All capacities are integer bytes; the terminal uses GiB (2^30 bytes). Let P be `hw.memsize`. Convert VM counts with `hw.pagesize` at runtime. Use `host_statistics64(HOST_VM_INFO64)` through at least revision 1. A missing required reading fails the command with a diagnostic rather than displaying an empty machine. Optional missing values are explicitly unavailable.

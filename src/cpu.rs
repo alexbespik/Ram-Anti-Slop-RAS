@@ -114,8 +114,8 @@ fn level(index: u32) -> Level {
     let name = read_key(&key("name"), &mut bytes)
         .and_then(|n| CStr::from_bytes_until_nul(&bytes[..n]).ok())
         .and_then(|s| s.to_str().ok())
-        .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-        .map(str::to_owned);
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::process::safe_name(s.as_bytes()));
     Level {
         name,
         physical_max: count(&key("physicalcpu_max")),
