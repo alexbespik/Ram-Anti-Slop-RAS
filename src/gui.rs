@@ -138,7 +138,7 @@ extern "C" fn tick(
         };
         let m = &s.vm.memory;
         let values = [
-            Some((m.occupied - m.file) as f64 * 100. / m.physical as f64),
+            Some(s.vm.budget.in_use as f64 * 100. / m.physical as f64),
             s.cpu.as_ref().and_then(|x| x.busy_pct),
             s.silicon.as_ref().and_then(|x| x.busy_pct),
             s.sensors.as_ref().and_then(|x| x.cpu_c),

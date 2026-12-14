@@ -60,7 +60,6 @@ pub struct Frame {
 pub struct Sampler<C> {
     collector: C,
     previous: Option<(Instant, Activity<u64>)>,
-    evidence: crate::budget::Evidence,
 }
 
 impl<C: Collector> Sampler<C> {
@@ -68,7 +67,6 @@ impl<C: Collector> Sampler<C> {
         Self {
             collector,
             previous: None,
-            evidence: Default::default(),
         }
     }
 
@@ -84,14 +82,9 @@ impl<C: Collector> Sampler<C> {
             Some((time, old)) => raw.activity.rates(&old, now.duration_since(time)),
             None => Activity::default(),
         };
-        let observed = self.evidence.record(
-            &memory,
-            raw.pressure == Some("normal"),
-            rates.swapouts == Some(0.0) && rates.compressions == Some(0.0),
-        );
         Ok(Frame {
             timestamp_ms,
-            budget: memory.with_evidence(reserve, observed),
+            budget: memory.budget(reserve),
             memory,
             swap: raw.swap,
             pressure: raw.pressure,

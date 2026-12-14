@@ -1,5 +1,5 @@
 //! A snapshot owns the readings for one refresh. Disabled groups aren't polled.
-use crate::{Darwin, Frame, Sampler, battery, cpu, disk, network, process, sensors, silicon};
+use crate::{Darwin, Frame, Sampler, battery, cpu, disk, llm, network, process, sensors, silicon};
 use serde::{Serialize, Serializer};
 use std::time::Instant;
 
@@ -15,10 +15,11 @@ pub enum Topic {
     Disk,
     Net,
     Proc,
+    Llm,
     Full,
 }
 
-pub const SOURCES: [(&str, &str); 9] = [
+pub const SOURCES: [(&str, &str); 10] = [
     ("silicon.clients", silicon::CLIENT_GUIDE),
     (
         "silicon.gpu_energy_j",
@@ -31,6 +32,7 @@ pub const SOURCES: [(&str, &str); 9] = [
     ("disk", disk::GUIDE),
     ("network", network::GUIDE),
     ("process", process::GUIDE),
+    ("llm", llm::GUIDE),
 ];
 
 fn metrics<S: Serializer>(frame: &Frame, serializer: S) -> Result<S::Ok, S::Error> {
@@ -83,6 +85,7 @@ impl Monitor {
             silicon: match topic {
                 Overview => Some(silicon::Collector::overview()),
                 Mem => Some(silicon::Collector::memory()),
+                Llm => Some(silicon::Collector::llm()),
                 Proc => Some(silicon::Collector::processes()),
                 Cpu | Power => Some(silicon::Collector::new()),
                 Full | Gpu => Some(silicon::Collector::with_metal()),
@@ -97,7 +100,7 @@ impl Monitor {
                 .then(battery::Collector::new),
             disk: matches!(topic, Full | Disk).then(disk::Collector::new),
             network: matches!(topic, Full | Net).then(network::Collector::new),
-            process: matches!(topic, Full | Proc).then(process::Collector::new),
+            process: matches!(topic, Full | Proc | Llm).then(process::Collector::new),
         })
     }
 

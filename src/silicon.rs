@@ -83,6 +83,14 @@ impl Collector {
         }
     }
 
+    /// Metal working set plus per-process GPU time, without IOReport channels.
+    pub fn llm() -> Self {
+        Self {
+            clients: Some(Default::default()),
+            ..Self::memory()
+        }
+    }
+
     pub fn sample(&mut self) -> Sample {
         let mut sample = Sample {
             metal_bytes: self.metal_bytes,

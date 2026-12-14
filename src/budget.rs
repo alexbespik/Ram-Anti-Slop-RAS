@@ -1,105 +1,78 @@
 use crate::Memory;
-use std::collections::VecDeque;
 
-#[derive(Debug)]
+/// Practical availability: what a new allocation can obtain without swap.
+///
+/// XNU's jetsam configuration defines available pages as free + pageable
+/// external (file-backed) pages (`VM_CHECK_MEMORYSTATUS`, osfmk/vm/vm_page.h).
+/// RAS uses the same reclaimable set plus unwired volatile purgeable pages,
+/// which the kernel discards instead of compressing. Anonymous memory is never
+/// counted as available; compression is reported separately as an estimate.
+#[derive(Debug, Clone, Copy)]
 pub struct Budget {
     pub reserve: u64,
-    pub strict: u64,
-    pub candidates: Option<u64>,
-    pub observed: Option<u64>,
-    pub reclaimable: u64,
-    pub pageable: u64,
+    /// Mach free, including speculative read-ahead (counted once).
+    pub free: u64,
+    /// File-backed pages excluding speculative: dropped if clean, written
+    /// back to their own files if dirty. Never swapped.
+    pub file_cache: u64,
+    /// Unwired pages of volatile purgeable objects.
+    pub purgeable: u64,
+    /// free + file_cache + purgeable.
+    pub available: u64,
+    /// free + inactive file pages + purgeable: the pages reclaimed first.
+    pub cold: Option<u64>,
+    /// physical − available: anonymous (non-purgeable), wired, compressor and unclassified.
+    pub in_use: u64,
+    /// Logical / physical compressor bytes.
+    pub ratio: Option<f64>,
+    /// Inactive anonymous pages that could be compressed at `ratio`.
+    pub compressible_source: Option<u64>,
+    /// Estimated physical gain from compressing `compressible_source`.
+    pub compressible: Option<u64>,
+    /// max(0, available − reserve).
+    pub headroom: u64,
+    /// max(0, available + compressible − reserve).
+    pub stretch: Option<u64>,
+    /// active + inactive + Mach free: macOS XNU's memorystatus available-page
+    /// input (`AVAILABLE_NON_COMPRESSED_MEMORY`), which drives pressure levels.
+    pub pressure_input: u64,
 }
 
 impl Memory {
     pub fn budget(&self, reserve: u64) -> Budget {
-        self.with_evidence(reserve, None)
-    }
-
-    pub(crate) fn with_evidence(&self, reserve: u64, observed: Option<u64>) -> Budget {
-        let candidates = self
+        let file_cache = self.file - self.speculative;
+        // Purgeable pages are internal objects, disjoint from free and file-backed.
+        let purgeable = self.purgeable.min(self.anonymous);
+        let available = self.mach_free + file_cache + purgeable;
+        let cold = self
             .inactive_file
-            .map(|n| n.min(self.inactive).min(self.file - self.speculative));
-        let credit = candidates.zip(observed).map_or(0, |(cap, n)| cap.min(n));
+            .map(|n| self.mach_free + n.min(file_cache) + purgeable);
+        let ratio = (self.compressor > 0 && self.logical_compressed >= self.compressor)
+            .then(|| self.logical_compressed as f64 / self.compressor as f64);
+        // Inactive queue minus its file pages; volatile pages may sit there too.
+        let compressible_source = self.inactive_file.map(|n| {
+            self.inactive
+                .saturating_sub(n)
+                .saturating_sub(purgeable)
+                .min(self.anonymous - purgeable)
+        });
+        let compressible = compressible_source
+            .zip(ratio)
+            .map(|(n, r)| (n as f64 * (1. - 1. / r)) as u64);
         Budget {
             reserve,
-            strict: self.strictly_free.saturating_sub(reserve),
-            candidates,
-            observed,
-            reclaimable: self.speculative + credit,
-            pageable: (self.mach_free + credit).saturating_sub(reserve),
+            free: self.mach_free,
+            file_cache,
+            purgeable,
+            available,
+            cold,
+            in_use: self.physical.saturating_sub(available),
+            ratio,
+            compressible_source,
+            compressible,
+            headroom: available.saturating_sub(reserve),
+            stretch: compressible.map(|c| (available + c).saturating_sub(reserve)),
+            pressure_input: self.active + self.inactive + self.mach_free,
         }
-    }
-}
-
-// Compare the current endpoint only with earlier samples in the same quiet run.
-// A file decline alone (e.g. an unmap) isn't evidence of absorbed demand.
-#[derive(Default)]
-pub(crate) struct Evidence(VecDeque<(u64, u64)>);
-
-impl Evidence {
-    pub fn record(&mut self, m: &Memory, normal: bool, quiet_interval: bool) -> Option<u64> {
-        if !normal || !quiet_interval {
-            self.0.clear();
-        }
-        if !normal {
-            return None;
-        }
-        let files = m.file - m.speculative;
-        let demand = m.occupied - m.file;
-        let displacement = self
-            .0
-            .iter()
-            .map(|&(old_files, old_demand)| {
-                old_files
-                    .saturating_sub(files)
-                    .min(demand.saturating_sub(old_demand))
-            })
-            .max();
-        if self.0.len() == 60 {
-            self.0.pop_front();
-        }
-        self.0.push_back((files, demand));
-        displacement
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Pages;
-
-    #[test]
-    fn credit_needs_both_demand_and_displacement_and_expires() {
-        let sample = |file, free| {
-            Memory::account(
-                100 * 4096,
-                4096,
-                Pages {
-                    file,
-                    free,
-                    speculative: 2,
-                    inactive: 20,
-                    inactive_file: Some(4),
-                    ..Pages::default()
-                },
-            )
-            .unwrap()
-        };
-        let mut history = Evidence::default();
-        let first = sample(30, 10);
-        assert_eq!(history.record(&first, true, false), None);
-        assert_eq!(history.record(&sample(20, 20), true, true), Some(0));
-        let now = sample(20, 14);
-        let change = history.record(&now, true, true);
-        assert_eq!(change, Some(6 * 4096));
-        assert_eq!(now.with_evidence(0, change).pageable, 18 * 4096);
-        for _ in 0..60 {
-            history.record(&now, true, true);
-        }
-        assert_eq!(history.record(&now, true, true), Some(0));
-        assert_eq!(history.record(&first, true, false), None);
-        assert_eq!(history.record(&now, false, true), None);
-        assert_eq!(history.record(&now, true, true), None);
     }
 }

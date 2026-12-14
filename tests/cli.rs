@@ -25,6 +25,11 @@ fn invalid_arguments_fail_without_emitting_a_snapshot() {
         &["--indicators", "cpu"],
         &["menu", "--indicators", "ram,invalid"],
         &["top", "--json"],
+        &["--ctx", "4096"],
+        &["mem", "--kv", "q8_0"],
+        &["llm", "--kv", "f32"],
+        &["llm", "--ctx", "0"],
+        &["llm", "--ctx", "many"],
     ] {
         let output = ras(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -47,6 +52,50 @@ fn invalid_arguments_cannot_control_the_terminal() {
                 .contains(['\x1b', '\r', '\n', '\u{202e}'])
         );
     }
+}
+
+#[test]
+fn llm_reports_explicit_model_files_without_discovery() {
+    // Minimal GGUF: Llama 3.1 8B attention shape (32 layers, 8 KV heads × 128).
+    let mut gguf = b"GGUF\x03\0\0\0".to_vec();
+    gguf.extend(0u64.to_le_bytes());
+    let kv: [(&str, u32); 5] = [
+        ("llama.block_count", 32),
+        ("llama.embedding_length", 4096),
+        ("llama.attention.head_count", 32),
+        ("llama.attention.head_count_kv", 8),
+        ("llama.context_length", 131072),
+    ];
+    gguf.extend((kv.len() as u64 + 1).to_le_bytes());
+    let string = |b: &mut Vec<u8>, s: &str| {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    };
+    string(&mut gguf, "general.architecture");
+    gguf.extend(8u32.to_le_bytes());
+    string(&mut gguf, "llama");
+    for (key, value) in kv {
+        string(&mut gguf, key);
+        gguf.extend(4u32.to_le_bytes());
+        gguf.extend(value.to_le_bytes());
+    }
+    let path = std::env::temp_dir().join(format!("ras-cli-{}.gguf", std::process::id()));
+    std::fs::write(&path, &gguf).unwrap();
+    let output = ras(&["llm", path.to_str().unwrap(), "--ctx", "8192", "--json"]);
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let model = &report["models"][0];
+    assert_eq!(report["models"].as_array().unwrap().len(), 1);
+    assert_eq!(model["weights"], gguf.len() as u64);
+    assert_eq!(model["need"]["kv"], 1u64 << 30);
+    assert_eq!(model["max_context_best"].as_u64().map(|n| n % 256), Some(0));
+    assert!(report["capacity"]["headroom"].is_u64());
+    assert!(model["verdict"].is_string());
 }
 
 #[test]

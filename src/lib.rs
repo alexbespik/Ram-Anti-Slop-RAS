@@ -4,6 +4,7 @@ pub mod battery;
 mod budget;
 pub mod cpu;
 pub mod disk;
+pub mod llm;
 mod metrics;
 pub mod monitor;
 #[cfg(target_os = "macos")]

@@ -4,9 +4,11 @@ mod tui;
 
 use ras::{
     GIB,
+    llm::{KvType, Library},
     monitor::{Monitor, Topic},
 };
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -18,12 +20,15 @@ Usage: ras [command] [options]
   sensors  power      Temperatures, fans, electrical and component power
   battery  disk  net  Charge, storage and network activity
   proc                Largest processes by physical footprint
-  top                 Interactive dashboard; c/m/r sort, space pause, q quit
+  llm [PATH...]       Local models: memory need, fit and max context
+  top                 Interactive dashboard; ? for keys, q quit
   menu  desktop       Native status indicators, optional desktop panel
   --indicators LIST   Menu items: ram,cpu,gpu,temp,power,battery,net
   --json              JSON lines; includes process names/PIDs unless scoped
   --explain           Memory formulas and source guide
   --reserve GiB       Planning margin (default 3, minimum 0)
+  --ctx TOKENS        Context for llm and top estimates (default 8192)
+  --kv f16|q8_0|q4_0  KV cache element type (default f16)
   --watch seconds     Refresh interval (0.1 to 86400 seconds)
   --count N           Stop after N watch samples
   -h, --help          Show this help";
@@ -52,6 +57,9 @@ struct Options {
     reserve: u64,
     interval: Option<Duration>,
     count: Option<u64>,
+    context: u64,
+    kv: KvType,
+    paths: Vec<PathBuf>,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -62,6 +70,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut reserve = 3 * GIB;
     let mut interval = None;
     let mut count = None;
+    let mut context = None;
+    let mut kv = None;
+    let mut paths = Vec::new();
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -98,6 +109,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 );
             }
             "--indicators" => indicators = Some(gui::selection(&value()?)?),
+            "--ctx" => {
+                context = Some(
+                    value()?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=1 << 24).contains(n))
+                        .ok_or("context must be 1 to 16777216 tokens")?,
+                );
+            }
+            "--kv" => {
+                kv = Some(KvType::parse(&value()?).ok_or("--kv must be f16, q8_0 or q4_0")?);
+            }
+            path if topic == Some(Topic::Llm) && !path.starts_with('-') => {
+                paths.push(PathBuf::from(path));
+            }
             "--help" | "-h" => {
                 mode = Mode::Help;
                 break;
@@ -126,6 +152,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     "disk" => Topic::Disk,
                     "net" => Topic::Net,
                     "proc" => Topic::Proc,
+                    "llm" => Topic::Llm,
                     "menu" | "desktop" | "top" => {
                         view = match command {
                             "top" => View::Top,
@@ -148,6 +175,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     if view != View::Text && matches!(mode, Mode::Json | Mode::Explain) {
         return Err("interactive views do not take output modes".into());
     }
+    if (context.is_some() || kv.is_some()) && !(topic == Some(Topic::Llm) || view == View::Top) {
+        return Err("--ctx and --kv require llm or top".into());
+    }
     let topic = topic.unwrap_or(match mode {
         Mode::Json => Topic::Full,
         Mode::Explain => Topic::Mem,
@@ -161,7 +191,22 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         reserve,
         interval,
         count,
+        context: context.unwrap_or(8192),
+        kv: kv.unwrap_or(KvType::F16),
+        paths,
     })
+}
+
+/// Explicit paths replace discovery; otherwise scan the default stores.
+fn library(paths: &[PathBuf]) -> Library {
+    if paths.is_empty() {
+        return Library::discover();
+    }
+    let mut library = Library::default();
+    for path in paths {
+        library.add_path(path);
+    }
+    library
 }
 
 fn run(options: Options) -> io::Result<()> {
@@ -169,10 +214,16 @@ fn run(options: Options) -> io::Result<()> {
         return writeln!(io::stdout().lock(), "{HELP}");
     }
     let mut sampler = Monitor::new(options.topic, options.reserve).map_err(io::Error::other)?;
+    let view = |options: &Options| output::LlmView {
+        library: library(&options.paths),
+        context: options.context,
+        kv: options.kv,
+    };
     match options.view {
         View::Top => {
             return tui::run(
                 sampler,
+                view(&options),
                 options.interval.unwrap_or(Duration::from_secs(1)),
                 options.count,
             );
@@ -180,6 +231,7 @@ fn run(options: Options) -> io::Result<()> {
         View::Menu | View::Desktop => return gui::run(sampler, options),
         View::Text => {}
     }
+    let models = (options.topic == Topic::Llm).then(|| view(&options));
     let mut out = io::BufWriter::new(io::stdout().lock());
     if options.interval.is_none()
         && !matches!(
@@ -193,7 +245,22 @@ fn run(options: Options) -> io::Result<()> {
     for index in 1.. {
         let start = Instant::now();
         let frame = sampler.sample().map_err(io::Error::other)?;
-        if options.mode == Mode::Json {
+        if let Some(models) = &models {
+            if options.interval.is_some() && options.mode != Mode::Json {
+                writeln!(out, "── {} ms Unix ──", frame.timestamp_ms)?;
+            }
+            match options.mode {
+                Mode::Json => output::llm_json(&mut out, &frame, models)?,
+                _ => {
+                    for line in output::llm_lines(&frame, models) {
+                        writeln!(out, "{line}")?;
+                    }
+                    if options.mode == Mode::Explain {
+                        writeln!(out, "\n{}", ras::llm::GUIDE)?;
+                    }
+                }
+            }
+        } else if options.mode == Mode::Json {
             output::json(&mut out, &frame)?;
         } else {
             if options.interval.is_some() {

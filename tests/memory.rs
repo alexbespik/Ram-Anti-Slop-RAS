@@ -26,9 +26,13 @@ fn backing_and_queue_views_are_not_additive() {
         assert_eq!(m.residual, i128::from(2 * size));
         let b = m.budget(3 * size);
         assert_eq!(m.logical_compressed, 112 * size);
-        assert_eq!(b.reclaimable, 4 * size);
-        assert_eq!(b.strict, 5 * size);
-        assert_eq!(b.pageable, 9 * size);
+        // free 12 (incl. speculative 4) + files 32 − 4 + purgeable 10.
+        assert_eq!(b.available, 50 * size);
+        assert_eq!(b.cold, Some(37 * size));
+        assert_eq!(b.in_use, 50 * size);
+        assert_eq!(b.headroom, 47 * size);
+        // Inactive 24 holds 15 file and up to 10 purgeable pages: nothing idle to compress.
+        assert_eq!(b.compressible, Some(0));
     }
 }
 
@@ -46,25 +50,41 @@ fn negative_residual_is_visible_not_reallocated() {
 
 #[test]
 fn missing_intersection_and_measured_zero_are_distinct() {
-    for (inactive_file, expected) in [(None, None), (Some(0), Some(0))] {
+    for (inactive_file, cold, compressible) in [(None, None, None), (Some(0), Some(22), Some(7))] {
         let m = Memory::account(
             100 * 4096,
             4096,
             Pages {
                 inactive_file,
+                logical_compressed: 12,
                 ..pages()
             },
         )
         .unwrap();
         let b = m.budget(0);
-        assert_eq!(b.candidates, expected);
-        assert_eq!(b.pageable, 12 * 4096);
+        assert_eq!(b.cold, cold.map(|n| n * 4096));
+        // Idle anonymous = inactive 24 − purgeable 10, compressed 2:1.
+        assert_eq!(b.compressible, compressible.map(|n| n * 4096));
+        assert_eq!(b.stretch, compressible.map(|n| (50 + n) * 4096));
+        assert_eq!(b.available, 50 * 4096);
     }
 }
 
 #[test]
+fn empty_compressor_has_no_ratio_or_compression_credit() {
+    let p = Pages {
+        compressor: 0,
+        logical_compressed: 0,
+        ..pages()
+    };
+    let b = Memory::account(100 * 4096, 4096, p).unwrap().budget(0);
+    assert_eq!((b.ratio, b.compressible, b.stretch), (None, None, None));
+    assert_eq!(b.headroom, 50 * 4096);
+}
+
+#[test]
 fn speculative_cannot_be_credited_again_even_with_skewed_queues() {
-    for (file, expected) in [(4, 0), (12, 8), (32, 24)] {
+    for (file, expected) in [(4, 0), (12, 8), (32, 28)] {
         let p = Pages {
             free: 4,
             file,
@@ -73,9 +93,10 @@ fn speculative_cannot_be_credited_again_even_with_skewed_queues() {
         };
         let m = Memory::account(100 * 4096, 4096, p).unwrap();
         let b = m.budget(0);
-        assert_eq!(b.strict, 0);
-        assert_eq!(b.candidates, Some(expected * 4096));
-        assert_eq!(b.pageable, 4 * 4096);
+        assert_eq!(m.strictly_free, 0);
+        assert_eq!(b.file_cache, expected * 4096);
+        assert_eq!(b.available, (4 + expected + 10) * 4096);
+        assert_eq!(b.cold, Some((4 + expected.min(30) + 10) * 4096));
     }
 }
 
@@ -83,10 +104,11 @@ fn speculative_cannot_be_credited_again_even_with_skewed_queues() {
 fn reserve_is_subtracted_once_and_each_scenario_floors_at_zero() {
     let m = Memory::account(100 * 4096, 4096, pages()).unwrap();
     let b = m.budget(8 * 4096 + 1);
-    assert_eq!((b.strict, b.pageable), (0, 4 * 4096 - 1));
-    for reserve in [40 * 4096, u64::MAX] {
+    assert_eq!(b.headroom, 42 * 4096 - 1);
+    assert_eq!(b.available, 50 * 4096);
+    for reserve in [50 * 4096, u64::MAX] {
         let b = m.budget(reserve);
-        assert_eq!((b.strict, b.pageable), (0, 0));
+        assert_eq!((b.headroom, b.stretch), (0, Some(0)));
     }
 }
 
@@ -155,8 +177,9 @@ fn absent_capabilities_have_null_values_and_keep_provenance() {
         "swap_used",
         "pressure",
         "inactive_file",
-        "candidates",
-        "observed_displacement",
+        "cold",
+        "compressible",
+        "stretch",
         "pageouts",
     ] {
         let metric = frame.metrics().find(|m| m.key == key).unwrap();
@@ -164,7 +187,7 @@ fn absent_capabilities_have_null_values_and_keep_provenance() {
         assert!(serde_json::to_value(&metric).unwrap()["value"].is_null());
         assert_eq!(
             metric.access,
-            if matches!(key, "pressure" | "observed_displacement") {
+            if key == "pressure" {
                 "private"
             } else {
                 "public"

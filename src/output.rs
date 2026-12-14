@@ -1,6 +1,8 @@
 use ras::{
     GIB,
+    llm::{self, Assessment, Capacity, KvType, Library, Model},
     monitor::{SOURCES, Snapshot, Topic},
+    process::Process,
 };
 use serde::{Serialize, Serializer};
 use std::io::{self, Write};
@@ -34,10 +36,26 @@ pub fn speed(value: Option<f64>) -> String {
     unreachable!()
 }
 
+/// One-line health verdict shared by the CLI, TUI and native detail view.
+pub fn verdict(f: &ras::Frame) -> &'static str {
+    let b = &f.budget;
+    if matches!(f.pressure, Some("critical")) {
+        "Critical pressure: close apps before allocating more."
+    } else if matches!(f.pressure, Some("warning")) || f.rates.swapouts.is_some_and(|v| v > 0.) {
+        "Pressure or swap-outs: defer large allocations."
+    } else if b.headroom > 0 {
+        "Headroom is reclaimable without swap; cache eviction costs re-reads."
+    } else if b.stretch.is_some_and(|n| n > 0) {
+        "Beyond the reserve: more needs compressing idle apps."
+    } else {
+        "No margin above the reserve: close apps before large allocations."
+    }
+}
+
 fn memory(s: &Snapshot) -> Vec<String> {
     let f = &s.vm;
     let (m, b, r) = (&f.memory, &f.budget, &f.rates);
-    let mut lines = vec![
+    vec![
         format!(
             "RAM {} GiB   pressure {}   swap {} / {} GiB",
             gib(m.physical),
@@ -45,58 +63,57 @@ fn memory(s: &Snapshot) -> Vec<String> {
             optional(f.swap.map(|x| x.used)),
             optional(f.swap.map(|x| x.total))
         ),
-        format!(
-            "Occupied {} GiB incl. files {}   free {} GiB",
-            gib(m.occupied),
-            gib(m.file),
-            gib(m.strictly_free)
-        ),
-        format!(
-            "Anonymous {}   wired {}   compressor {} GiB",
-            gib(m.anonymous),
-            gib(m.wired),
-            gib(m.compressor)
-        ),
-        format!(
-            "Compressed contents {} GiB logical",
-            gib(m.logical_compressed)
-        ),
         String::new(),
         format!(
-            "CPU pageable estimate   {} GiB after {} GiB reserve",
-            gib(b.pageable),
-            gib(b.reserve)
+            "Available   {:>6} GiB  = free {} + file cache {} + purgeable {}",
+            gib(b.available),
+            gib(b.free),
+            gib(b.file_cache),
+            gib(b.purgeable)
         ),
         format!(
-            "No eviction {} GiB   estimated reclaim {} GiB",
-            gib(b.strict),
-            gib(b.reclaimable)
+            "  cold      {:>6} GiB  free + inactive files {} + purgeable",
+            optional(b.cold),
+            optional(m.inactive_file)
         ),
-        format!("Observed file displacement {} GiB", optional(b.observed)),
-    ];
-    lines.push(
-        if matches!(f.pressure, Some("warning" | "critical")) || r.swapouts.is_some_and(|v| v > 0.)
-        {
-            "Pressure or swap-outs: defer large allocations."
-        } else if b.pageable == 0 {
-            "No margin under this policy. More would need new evidence."
-        } else {
-            "Replay scenario only; responsiveness is not guaranteed."
-        }
-        .into(),
-    );
-    lines.extend([
         format!(
-            "Metal working set {} GiB recommended, not free",
+            "  compress  {:>6} GiB  est. from idle anonymous {} GiB at {} : 1",
+            optional(b.compressible),
+            optional(b.compressible_source),
+            b.ratio.map_or_else(|| "n/a".into(), |r| format!("{r:.2}"))
+        ),
+        format!(
+            "Headroom    {:>6} GiB  available − {} GiB reserve   stretch {} GiB",
+            gib(b.headroom),
+            gib(b.reserve),
+            optional(b.stretch)
+        ),
+        format!(
+            "In use      {:>6} GiB  apps {} + wired {} + compressor {} + other {}",
+            gib(b.in_use),
+            gib(m.anonymous.saturating_sub(b.purgeable)),
+            gib(m.wired),
+            gib(m.compressor),
+            gib(m.residual)
+        ),
+        verdict(f).into(),
+        format!(
+            "Metal working set {} GiB recommended (GPU guidance, not free memory)",
             optional(s.silicon.as_ref().and_then(|x| x.metal_bytes))
         ),
-        "Additional wired / GPU limit: unavailable".into(),
         String::new(),
         format!("Overlapping views · GiB · {} bytes/page", m.page_size),
         format!(
-            "Mach free {} incl. speculative {}",
+            "Mach free {} incl. speculative {}   strictly free {}",
             gib(m.mach_free),
-            gib(m.speculative)
+            gib(m.speculative),
+            gib(m.strictly_free)
+        ),
+        format!(
+            "Anonymous {}   file-backed {}   compressed contents {} logical",
+            gib(m.anonymous),
+            gib(m.file),
+            gib(m.logical_compressed)
         ),
         format!(
             "Active {}   inactive {}   purgeable {}",
@@ -105,8 +122,13 @@ fn memory(s: &Snapshot) -> Vec<String> {
             gib(m.purgeable)
         ),
         format!(
-            "Inactive files {}   signed residual {}",
-            optional(m.inactive_file),
+            "Kernel pressure input {} GiB ({:.0}%: active + inactive + free)",
+            gib(b.pressure_input),
+            b.pressure_input as f64 * 100. / m.physical as f64
+        ),
+        format!(
+            "Occupied {}   signed residual {}",
+            gib(m.occupied),
             gib(m.residual)
         ),
         "Activity · pages/s · n/a = unavailable".into(),
@@ -122,8 +144,7 @@ fn memory(s: &Snapshot) -> Vec<String> {
             number(r.compressions),
             number(r.decompressions)
         ),
-    ]);
-    lines
+    ]
 }
 
 fn gpu_processes(s: &Snapshot, lines: &mut Vec<String>) {
@@ -185,6 +206,7 @@ pub fn lines(s: &Snapshot, topic: Topic) -> Vec<String> {
             gpu_processes(s, &mut lines);
             lines
         }
+        Llm => running_lines(s),
         Overview | Full => {
             let f = &s.vm;
             let m = &f.memory;
@@ -198,13 +220,15 @@ pub fn lines(s: &Snapshot, topic: Topic) -> Vec<String> {
             let busy = cpu
                 .busy_pct
                 .map_or_else(String::new, |x| format!("{x:.1}%   "));
+            let b = &f.budget;
             vec![
                 format!(
-                    "RAM    {} / {} GiB occupied ({} files)   {} free",
-                    gib(m.occupied),
+                    "RAM    {} GiB available of {}   free {} · file cache {} · purgeable {}",
+                    gib(b.available),
                     gib(m.physical),
-                    gib(m.file),
-                    gib(m.strictly_free)
+                    gib(b.free),
+                    gib(b.file_cache),
+                    gib(b.purgeable)
                 ),
                 format!(
                     "VM     {} pressure   {} GiB swap   {} GiB compressed physical",
@@ -250,6 +274,237 @@ pub fn human(out: &mut impl Write, s: &Snapshot, topic: Topic, explain: bool) ->
         }
     }
     Ok(())
+}
+
+/// Compact token counts: 8192 → 8k.
+pub fn tokens(n: Option<u64>) -> String {
+    match n {
+        None => "—".into(),
+        Some(n) if n >= 1024 => format!("{}k", n / 1024),
+        Some(n) => n.to_string(),
+    }
+}
+
+pub struct LlmView {
+    pub library: Library,
+    pub context: u64,
+    pub kv: KvType,
+}
+
+impl LlmView {
+    pub fn capacity(s: &Snapshot) -> Capacity {
+        Capacity::new(
+            &s.vm.memory,
+            &s.vm.budget,
+            s.silicon.as_ref().and_then(|x| x.metal_bytes),
+        )
+    }
+
+    /// Models sorted by weights, each assessed against this snapshot.
+    pub fn rows(&self, s: &Snapshot) -> Vec<(&Model, Assessment)> {
+        let capacity = Self::capacity(s);
+        let mut rows: Vec<_> = self
+            .library
+            .models
+            .iter()
+            .map(|m| (m, m.assess(&capacity, self.context, self.kv)))
+            .collect();
+        rows.sort_by(|a, b| a.0.weights.cmp(&b.0.weights).then(a.0.name.cmp(&b.0.name)));
+        rows
+    }
+}
+
+/// Inference runtimes found by process name, largest footprint first.
+pub fn running(s: &Snapshot) -> Vec<(&Process, Option<f64>)> {
+    let Some(p) = &s.process else {
+        return Vec::new();
+    };
+    let gpu = s.silicon.as_ref().and_then(|x| x.clients.as_ref());
+    let mut rows: Vec<_> = p
+        .rows
+        .iter()
+        .filter(|p| llm::is_inference(&p.name))
+        .map(|p| {
+            (
+                p,
+                gpu.and_then(|g| g.by_pid.get(&p.pid))
+                    .map(|c| c.gpu_ms_per_s),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0.footprint));
+    rows
+}
+
+fn running_lines(s: &Snapshot) -> Vec<String> {
+    let rows = running(s);
+    let mut lines = vec![format!(
+        "Running inference processes (matched by name): {}",
+        if rows.is_empty() { "none" } else { "" }
+    )];
+    for (p, gpu) in rows {
+        lines.push(format!(
+            "  {:>6}  {:<24.24} footprint {:>6} GiB   GPU {:>7} ms/s   CPU {:>6}%",
+            p.pid,
+            p.name,
+            gib(p.footprint),
+            number(gpu),
+            number(p.cpu_pct)
+        ));
+    }
+    lines
+}
+
+pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
+    let c = LlmView::capacity(s);
+    let b = &s.vm.budget;
+    let mut lines = vec![
+        format!(
+            "Local models · context {} · KV {} · reserve {} GiB · pressure {}",
+            tokens(Some(view.context)),
+            view.kv.name(),
+            gib(b.reserve),
+            s.vm.pressure.unwrap_or("n/a")
+        ),
+        format!(
+            "Capacity GiB: now {} · tight {} (reserve + compression) · apps closed {} · Metal working set {}",
+            gib(c.headroom),
+            gib(c.tight),
+            gib(c.machine),
+            optional(c.gpu)
+        ),
+        String::new(),
+        format!(
+            "{:<34} {:<5} {:<6} {:>8} {:>6} {:>11}  {:<10} {:>6} {:>6}",
+            "Model", "Store", "Quant", "Weights", "KV", "Need GiB", "Fit", "ctx now", "best"
+        ),
+    ];
+    let rows = view.rows(s);
+    if rows.is_empty() {
+        lines.push("No models found in LM Studio, Ollama or Hugging Face stores.".into());
+    }
+    let mut notes: Vec<&str> = Vec::new();
+    for (m, a) in rows {
+        let mut marks = String::new();
+        for note in m
+            .notes
+            .iter()
+            .copied()
+            .chain(m.layers.as_ref().err().copied())
+        {
+            let index = notes.iter().position(|n| *n == note).unwrap_or_else(|| {
+                notes.push(note);
+                notes.len() - 1
+            });
+            marks.push_str(&format!("[{}]", index + 1));
+        }
+        let source = match m.source {
+            "lmstudio" => "lms",
+            "huggingface" => "hf",
+            other => other,
+        };
+        lines.push(format!(
+            "{:<34.34} {:<5} {:<6.6} {:>8} {:>6} {:>11}  {:<10} {:>6} {:>6} {marks}",
+            m.name,
+            source,
+            m.quant.as_deref().unwrap_or("?"),
+            gib(m.weights),
+            a.need.kv.map_or_else(|| "?".into(), gib),
+            format!("{}–{}", gib(a.need.low), gib(a.need.high)),
+            a.verdict.label(),
+            tokens(a.max_context_now),
+            tokens(a.max_context_best),
+        ));
+    }
+    for (i, note) in notes.iter().enumerate() {
+        lines.push(format!("[{}] {note}", i + 1));
+    }
+    if !view.library.skipped.is_empty() {
+        lines.push(format!(
+            "{} candidate(s) skipped as unreadable or unsupported; see --json.",
+            view.library.skipped.len()
+        ));
+    }
+    lines.push(String::new());
+    lines.extend(running_lines(s));
+    lines.push(
+        "Need = weights + KV + runtime overhead range. Fit uses the high end; running models are already in use. Estimates, not guarantees."
+            .into(),
+    );
+    lines
+}
+
+#[derive(Serialize)]
+struct LlmModel<'a> {
+    #[serde(flatten)]
+    model: &'a Model,
+    kv_layout: Option<&'static str>,
+    #[serde(flatten)]
+    assessment: Assessment,
+}
+
+#[derive(Serialize)]
+struct RunningJson<'a> {
+    pid: i32,
+    name: &'a str,
+    footprint: u64,
+    rss: u64,
+    cpu_pct: Option<f64>,
+    gpu_ms_per_s: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct LlmJson<'a> {
+    timestamp_ms: u64,
+    context: u64,
+    kv_type: KvType,
+    capacity: Capacity,
+    available: u64,
+    reserve: u64,
+    pressure: Option<&'static str>,
+    models: Vec<LlmModel<'a>>,
+    skipped: &'a [(std::path::PathBuf, String)],
+    running: Vec<RunningJson<'a>>,
+    method: &'static str,
+}
+
+pub fn llm_json(out: &mut impl Write, s: &Snapshot, view: &LlmView) -> io::Result<()> {
+    let b = &s.vm.budget;
+    serde_json::to_writer(
+        &mut *out,
+        &LlmJson {
+            timestamp_ms: s.timestamp_ms,
+            context: view.context,
+            kv_type: view.kv,
+            capacity: LlmView::capacity(s),
+            available: b.available,
+            reserve: b.reserve,
+            pressure: s.vm.pressure,
+            models: view
+                .rows(s)
+                .into_iter()
+                .map(|(model, assessment)| LlmModel {
+                    model,
+                    kv_layout: model.layers.as_ref().err().copied(),
+                    assessment,
+                })
+                .collect(),
+            skipped: &view.library.skipped,
+            running: running(s)
+                .into_iter()
+                .map(|(p, gpu)| RunningJson {
+                    pid: p.pid,
+                    name: &p.name,
+                    footprint: p.footprint,
+                    rss: p.rss,
+                    cpu_pct: p.cpu_pct,
+                    gpu_ms_per_s: gpu,
+                })
+                .collect(),
+            method: llm::GUIDE,
+        },
+    )?;
+    writeln!(out)
 }
 
 struct Sources;
