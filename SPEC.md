@@ -5,12 +5,13 @@ Build `cargo build --locked --release`; run `./target/release/ras`. Requires mac
 | Command | Result |
 | --- | --- |
 | `ras` | Fast overview: current memory, CPU load averages, GPU, temperatures, power and battery |
-| `ras mem` / `ras mem --explain` | Physical backing, overlapping queues, rates, reserve, formulas and sources |
+| `ras mem` / `ras mem --explain` | Available memory (free + file cache + purgeable), headroom after the reserve, compression estimate, backing, queues, rates, formulas and sources |
 | `ras cpu` / `ras gpu` | Core load, topology and device telemetry |
 | `ras sensors` / `ras power` / `ras battery` | Read-only thermal, electrical, energy and charge measurements |
 | `ras disk` / `ras net` | Capacity and activity, interface counters and rates |
 | `ras proc` | Largest readable processes by physical footprint and GPU clients by reported queue time |
-| `ras top` | Live terminal dashboard; c/m/r sort CPU/footprint/RSS, arrows scroll, space pauses, q quits |
+| `ras llm [PATH...]` | Local models (LM Studio, Ollama, Hugging Face cache, or the given GGUF files/model folders): weights, KV cache, need range, fit verdict and largest context that fits now / with apps closed. `--ctx 32768 --kv q8_0` change the scenario. Reads headers and configs only. |
+| `ras top` | btop-style dashboard: CPU graph and per-core meters, memory availability, GPU, network/disk/power, local LLM fit and processes. c/m/r/g sort CPU/footprint/RSS/GPU, `/` filter, arrows/PgUp/PgDn scroll, `+`/`-` context, `k` KV type, `l` LLM panel, space pause, q quit. Needs 80×24. |
 | `ras menu` / `ras desktop` | Native menu bar with optional desktop panel. Click for detail, secondary click for settings and Quit. |
 | `ras menu --indicators ram,cpu,gpu,temp,power,battery,net` | Select compact indicators at startup |
 | `ras --json` | Full structured snapshot; prefix with a resource command for a focused snapshot |
@@ -19,7 +20,7 @@ Build `cargo build --locked --release`; run `./target/release/ras`. Requires mac
 
 Use `--watch` for a selectable interval (0.1–86400 seconds). Streams start immediately with unavailable deltas. One-shot rate commands collect a short baseline; the default overview avoids this delay. Text and JSON streams are for scripts; `top` updates in place.
 
-**Privacy:** `ras --json` includes process names, PIDs, GPU clients, interface names and device measurements. Prefer `ras mem --json` for memory reports. Inspect logs before sharing. See [AUDIT.md](AUDIT.md) for private API and distribution limits.
+**Privacy:** `ras --json` includes process names, PIDs, GPU clients, interface names and device measurements; `ras llm --json` adds local model paths (including your home directory) and inference process names. Prefer `ras mem --json` for memory reports. Inspect logs before sharing. See [AUDIT.md](AUDIT.md) for private API and distribution limits.
 
 ## How to read it
 
@@ -30,13 +31,28 @@ All capacities are integer bytes; the terminal uses GiB (2^30 bytes). Let P be `
 - `vm.swapusage` reports current used/available/total disk swap. Pressure is optional private `kern.memorystatus_vm_pressure_level`: normal/warning/critical, never an input to capacity. No GPU pool is added to RAM. See [PRIOR_ART.md](PRIOR_ART.md) for the Stats comparison.
 - Watch shows per-second deltas of cumulative VM pages compressed, decompressed, paged in/out and swapped in/out, using monotonic elapsed time. First sample, reset or zero duration: corresponding rate unavailable. These are pages/s, **not** physical disk throughput. Snapshots can be cached and aren't atomic across sources. Rates use one prior observation.
 
-## Planning policy, not a prediction of success
+## Available memory: the macOS MemAvailable
 
-For CPU-pageable requests, strict = max(0, U − reserve). The replay estimate = max(0, F + credit − reserve). F includes speculative pages once. No memory is actually reserved. Zero means no positive margin under these assumptions, not an allocation failure. Under elevated pressure or swap-out activity defer large requests. No conversion from pressure to GiB, no discount factor applied to all file cache, no credit for future compression or swap.
+Strictly free memory is not what a new app can get: the kernel hands out file cache and volatile purgeable pages before it compresses or swaps anything. RAS reports what is obtainable **without swap or compression**:
 
-During monitoring, retain up to 60 prior endpoints in a continuous run of normal pressure with zero increments in compressions and swap-outs. Missing or reset counters break the run. For each prior endpoint compare today's non-file increase with the decrease in non-speculative files (E − S). Take the smaller positive change, or zero, then the maximum across endpoints. This is observed displacement, **not** proof of cause, clean pages or acceptable latency. Bound replay credit by that displacement, inactive file pages, inactive pages and E − S. With missing evidence or intersection, credit no extra files. Estimated reclaimable = S + credit. This scenario asks what would fit if the observed change repeated; workload shifts invalidate it. No history is persisted.
+- **Available** = F + (E − S) + V, where V = purgeable (unwired pages of volatile purgeable objects, `vm_page_purgeable_count`; internal, so disjoint from F and E). This is XNU's own jetsam definition of available pages, free + pageable external (`VM_CHECK_MEMORYSTATUS`, [osfmk/vm/vm_page.h](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_page.h)), plus V, which the kernel purges instead of compressing. Activity Monitor's *Cached Files* is the same idea. Clean file pages are dropped; dirty ones are written back to their own files, never to swap. Re-reading an evicted file costs I/O. No percentage discount is applied.
+- **Cold** = F + min(inactive external, E − S) + V: the part the pageout daemon takes first. Needs the newer VM reply; otherwise unavailable.
+- **In use** = P − Available = anonymous − V + wired + compressor + signed residual.
+- **Compressible** (estimate) = (inactive − inactive external − V) × (1 − 1/r), r = logical / physical compressor bytes. Idle app memory could be squeezed this much if it compresses like today's contents. Costs CPU and latency on access; never counted as available. Unavailable while the compressor is empty.
+- **Headroom** = max(0, Available − reserve); **stretch** = max(0, Available + Compressible − reserve). No memory is reserved; the reserve keeps cache and responsiveness for the desktop.
+- **Kernel pressure input** = active + inactive + F, macOS XNU's `AVAILABLE_NON_COMPRESSED_MEMORY`, which drives pressure levels (`memory_pressure`'s "free percentage"). It counts compressible anonymous pages, so it is shown for context, not used as capacity.
 
-Metal's recommended working set is independent performance guidance for total device resources, not additional available space. Wired and GPU allocations have separate constraints; no safe incremental limit is inferred for either.
+Under warning/critical pressure or swap-outs, defer large allocations regardless of headroom. Metal's recommended working set is performance guidance for one device's resources, not free memory.
+
+## Local LLM fit
+
+`ras llm` and the `top` LLM panel estimate each model's memory at a chosen context and compare it with live capacity. Need = weights + KV + overhead (low–high):
+
+- **Weights**: file bytes (all GGUF split parts; MLX/safetensors shards; a vision projector beside the GGUF or in the Ollama manifest). On the validation Mac, llama.cpp's logged model buffers matched the GGUF file within 0.2% for three of four models; Gemma 4's CPU + Metal mapped buffers sum to 11% more than its file, unresolved (see [VALIDATION.md](VALIDATION.md)).
+- **KV cache**: Σ over attention layers of kv_heads × (key_len + value_len) × cells × element bytes, from GGUF metadata (per-layer head counts, `sliding_window` + pattern, `*_swa` lengths, shared KV layers) or `config.json` (`layer_types`, `sliding_window_pattern`, global head counts/dims, `text_config`). Cells = context padded to 256; sliding layers keep min(context, window), plus llama.cpp's 512-token micro-batch for GGUF. Convolution/recurrent layers keep no KV (state not counted, flagged). Latent attention (MLA) is unavailable, never zero. Sliding windows without a layout are counted as full layers and flagged as an upper bound. Element bytes: f16 2, q8_0 34/32, q4_0 18/32.
+- **Overhead**: 0.10 GiB to 0.35 GiB + vocabulary × 2 KiB (GGUF f32 logits, 512-token batch) or × 4 KiB (MLX bf16 logits, 2048-token prefill). A heuristic range, not a measurement.
+
+Verdicts use the high end, capped by Metal's recommended working set (full GPU offload): **fits now** ≤ headroom; **tight** ≤ Available + Compressible ignoring the reserve (expect pressure); **close apps** low end ≤ P − wired − reserve; **over GPU** fits RAM but not the Metal working set (partial offload only); **too big** otherwise. Max context = largest multiple of 256 up to the trained length whose high estimate fits now / with apps closed. A model that is already loaded is already in use, so its own row understates what remains. Running runtimes (Ollama, llama.cpp servers, LM Studio, llmster, koboldcpp, …) are matched by process name only: Python-hosted MLX servers are not recognised.
 
 ## Data contract
 
@@ -44,6 +60,6 @@ JSON `metrics` keys each carry `value`, `unit`, `scope`, `timestamp_ms` (Unix sa
 
 `timestamp_ms` timestamps the start of collection; `interval_s` is the monotonic interval between frames. CPU, silicon, sensors, battery, disk, network and process groups have named fields with a `sources` guide per group, not a duplicated description per PID or channel. Absent group = not requested. A source's own interval or battery update time takes precedence. The sample time is not necessarily the firmware update time. Rate counters do not imply synchronized snapshots. `ras proc` CPU uses one core as 100%, unlike whole-host CPU. Network summary follows the busiest non-loopback up interface and can switch links. Temperature means describe firmware channel families, not individual cores. Power sources overlap; never sum them.
 
-The menu defaults to RAM and CPU. RAM here is **non-file occupancy / physical capacity**, not pressure or the fraction that cannot be reclaimed. `top` graphs total occupancy including files. Changes from the secondary-click menu last for this run. `desktop` opens the same monitor with a movable panel; closing the panel leaves the status items active. Graphs show the last 60 readings (90 in `top`); missing readings leave gaps. Desktop buttons also open detail. Hidden groups aren't polled; opening a popover fills in missing groups, and process rates may need another tick. Select Quit RAS from the indicator menu to stop the monitor.
+The menu defaults to RAM and CPU. RAM here is **in use / physical capacity** (P − Available), not pressure. `top` graphs the same in-use share. Changes from the secondary-click menu last for this run. `desktop` opens the same monitor with a movable panel; closing the panel leaves the status items active. Graphs show the last 60 readings (`top`: as many as fit, two per braille cell); missing readings leave gaps. Desktop buttons also open detail. Hidden groups aren't polled; opening a popover fills in missing groups, and process rates may need another tick. Select Quit RAS from the indicator menu to stop the monitor.
 
 Run `./package.sh` for a locally ad-hoc signed `target/release/RAS.app` and `RAS.zip`, including license notices. The bundled executable defaults to the menu; the standalone `ras` defaults to the CLI. No installation, login item, Developer ID or notarization. Keep corresponding source with any distribution.

@@ -1,5 +1,28 @@
 # RAS release validation
 
+## 2026-12-14: available memory, local LLM fit, btop-style dashboard
+
+Same Mac (Apple M5, 24 GiB, macOS 27.0.1 26A434, Rust 1.100.1), ordinary desktop load (browser, Telegram, terminal, Stats), no inference runtime running. No model was loaded, no memory pressure was induced.
+
+- `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`: clean. `cargo test --locked --release`: 31 passed (18 library, 4 CLI, 9 memory accounting).
+- **Availability.** Run back to back, the 860e1ec build printed `CPU pageable estimate 0.00 GiB` (0.73 GiB strictly free, normal pressure, no swap) and this build printed Available 6.53 GiB = free 0.82 + file cache 5.51 + purgeable 0.19, headroom 3.53 GiB after the 3 GiB reserve, and 1.25 GiB compressible at the observed 1.75:1 ratio. The derived kernel pressure input read 69.5% of RAM while `sysctl kern.memorystatus_level` read 71% moments later (the kernel excludes secluded pages and updates asynchronously). The XNU formulas were checked in `osfmk/vm/vm_page.h` (`VM_CHECK_MEMORYSTATUS`, `AVAILABLE_NON_COMPRESSED_MEMORY`), `osfmk/vm/vm_pageout.c` (`memorystatus_level`) and `osfmk/vm/vm_resident.c` (purgeable counts only unwired volatile pages; speculative pages also count as pageable external). The Telegram/Discord scenario was not re-run.
+- **LLM estimates vs llama.cpp.** Ollama's own server logs from earlier ordinary use record llama.cpp buffer sizes. Estimates below come from `ras llm --ctx N --json` on the same GGUF blobs (MiB):
+
+| Model, context | Logged model buffers | File (RAS weights) | Logged KV | RAS KV | Logged compute | Logged sum | RAS need low–high |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| llama3.1 8B Q4_K_M, 4096 | 4685 | 4692 | 512 | 512 | 124 | 5321 | 5307–5813 |
+| llama3.1 8B Q4_K_M, 8192 | 4685 | 4692 | 1024 | 1024 | 264 | 5973 | 5819–6325 |
+| dolphin-llama3 8B Q4_0, 8192 | 4438 | 4445 | 1024 | 1024 | 264 | 5726 | 5571–6078 |
+| qwen2.5-coder 7B Q4_K_M, 4096 | 4460 | 4466 | 224 | 224 | 147 | 4831 | 4792–5345 |
+| qwen2.5-coder 7B Q4_K_M, 8192 | 4460 | 4466 | 448 | 448 | 310 | 5218 | 5016–5569 |
+| qwen2.5-coder 7B Q4_K_M, 16384 | 4460 | 4466 | 896 | 896 | 342 | 5698 | 5464–6017 |
+| gemma4 12B Q4_K_M + projector, 4096 | 7812 | 7206 | 544 | 544 | 132 | 8488 | 7852–8620 |
+
+KV matched exactly in every logged case, including Gemma 4's interleaved sliding-window layers (64 MiB global + 480 MiB SWA). Weights matched within 0.2% except Gemma 4, whose CPU + Metal *mapped* buffers exceed the file by 11%; whether those mappings overlap physically is unresolved. Logged sums omit the runner's own process memory, so they bound real use from below. MLX estimates have no logged ground truth here.
+- **Dashboard.** Rendered `ras top` in a PTY through a VT100 emulator (pyte) at 80×24, 100×32, 120×40, 130×44 and 200×56: borders, braille graphs, per-core meters, memory, GPU, sys, LLM and process panels laid out without overlap. Exercised footprint sort, `/` filter, context doubling and KV switching; `q` left the alternate screen and restored the cursor every time.
+- **Cost.** 20 s steady-state window after startup, 120×40 PTY: `ras top --watch 2` 0.65% of one core, identical to the 860e1ec dashboard measured the same way minutes apart; `--watch 1` 1.40%. Footprint 6.5 MiB (peak 8.8 MiB). `ras llm` with 12 local models: 0.32 s wall, 5.3 MiB peak footprint. `ras` overview: 2.0 MiB peak footprint. `ras menu --watch 0.5 --count 3` exited cleanly; the native panels were not visually re-inspected.
+
+## 2026-12-12 release
 Local Apple M5, 24 GiB, arm64 macOS 27.0.1 (26A434), Rust 1.100.1. Results describe this run, not guarantees. See [SPEC.md](SPEC.md) for commands and accounting. The earlier memory-only run below is retained for historical context.
 
 ## Correctness and packaging
