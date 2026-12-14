@@ -1,5 +1,75 @@
 # RAS release validation
 
+## 2026-12-14 (evening): real model loads with full contexts
+
+The earlier check compared estimates with llama.cpp's *logged* buffers. That misses memory a runtime takes later: the case where a model loaded fine and then grew until the Mac ran out. This round loaded real models, filled the context, and measured what the machine actually lost. The user authorized loading models and filling contexts for this test. Mac: M5, 24 GiB, macOS 27.0.1, about 14 GiB available before each test, ordinary apps left open.
+
+### Method
+
+The harness is [`validation/llm_fit.py`](validation/llm_fit.py), development-only. It uses RAS for both planning and measurement:
+
+1. **Predict.** `ras llm --json --ctx N` gives need low/high/sustained for the exact model. The test runs only if *high* ≤ what RAS says is obtainable without swap (available + compressible). Ollama's 8 GiB prompt-cache growth can't build up in a single test, so it is checked separately (step 6).
+2. **Meter.** `ras proc --json --watch 0.5` streams in-use, available, wired, file cache, compressor, pressure, swap and every process's footprint for the whole run.
+3. **Baseline.** Median of 4 s of samples before loading.
+4. **Load and fill.**
+   - Ollama 0.31: `/api/generate` with `num_ctx = N`, one slot, f16 KV, flash attention auto; Ollama starts llama-server with `-ub 1024`.
+   - LM Studio: `lms load -c N --gpu max --parallel 1`, then `/v1/completions`.
+   - A short probe measures characters per token, then a raw prompt fills ≈92% of N (the token count reported by the server is recorded), followed by 16 generated tokens.
+   - A watchdog unloads the model if pressure leaves *normal* or swap grows 512 MiB. Neither happened.
+5. **Measure.**
+   - *Demand* = rise in RAS *in use* while loaded, relative to the mean of the before and after baselines, so background drift cancels.
+   - Plus GGUF file pages that Metal doesn't map. They stay resident but count as file cache: per model, max(0, file size − MTL0_Mapped buffer), from llama.cpp's log.
+   - *Peak* = the highest in-use sample from load to the end of generation.
+   - For llama-server, the RAM prompt cache it reports holding is subtracted before comparing with *high*, and counted against *sustained*.
+6. **Growth test.** Four unrelated ≈15k-token prompts in a row at 16k context, measuring in-use after each one.
+7. **Unload.** Wait, re-measure baseline, and report drift; the largest drift was 0.2 GiB.
+
+Pass = peak ≤ predicted high (and ≤ sustained). Estimates were revised after the first round exposed three under-predictions, so the MLX formula is **fitted to the same runs it is checked against**. It still needs out-of-sample confirmation.
+
+### Results (GiB, peak during fill and generation)
+
+| Runtime · model · context (tokens filled) | Predicted low–high | Measured peak | |
+|---|---:|---:|---|
+| Ollama · qwen2.5-coder 7B Q4_K_M · 4k (3,669) | 4.68–5.25 | 4.85 | ok |
+| Ollama · qwen2.5-coder 7B · 16k (15,432) | 5.34–6.00 | 5.79 | ok |
+| Ollama · qwen2.5-coder 7B · 32k (31,619)¹ | –7.00 | 6.78 | ok |
+| Ollama · llama3.1 8B Q4_K_M · 8k (7,825) | 5.68–6.24 | 5.95 | ok |
+| Ollama · llama3.1 8B · 32k (31,225)¹ | –9.43 | 8.81 | ok |
+| Ollama · gemma4 12B + draft + projector · 8k (8,027) | 8.38–9.83 | 9.52 | ok |
+| Ollama · gemma4 12B · 32k (31,880) | 8.81–10.53 | 10.41 + 0.45 prompt cache | ok, 0.12 margin |
+| LM Studio MLX · DeepSeek-R1-Qwen3 8B 4-bit · 4k (3,669) | 4.95–7.28 | 6.69 | ok² |
+| LM Studio MLX · same · 8k (7,823) | 5.52–8.40 | 7.34 | ok² |
+| LM Studio MLX · same · 16k (15,432) | 6.64–10.65 | 9.77 | ok² |
+| LM Studio MLX · LFM2.5 1.2B 8-bit · 32k (30,306) | 1.63–3.11 | 3.07 | ok², 0.04 margin |
+| LM Studio MLX · gemma-4-E4B 4-bit · 16k (15,851) | 6.73–9.60 | 9.41 | ok² |
+
+¹ Measured before the final GGUF revision and not re-run since. ² In-sample: the MLX overhead was fitted to these runs.
+
+**Growth test** (Ollama qwen2.5-coder, 16k context): peak in-use rose 5.36 → 6.36 → 7.20 → 8.00 GiB over four unrelated prompts, while the load-time estimate's high end was 5.88. llama-server logged its RAM prompt cache growing to 2,546 MiB after four saves, against a configured limit of 8,192 MiB. This is the "grows as you use it" failure.
+
+### What the loads showed, and what changed in RAS
+
+- **GGUF weights stay out of "available".** llama.cpp's Metal mapping wires the mmap'd weights (+4.4 GiB wired for qwen). Only the CPU-mapped remainder stays as file cache. RAS's *in use* rose by weights + KV + compute, as the availability model expects.
+- **Ollama prompt cache grows with use (fixed).** llama-server keeps the previous conversation's KV state in RAM each time a new one starts, up to `--cache-ram 8192` MiB, and Ollama doesn't lower it. Ollama models now carry **+grow 8 GiB**. Verdicts and max context use *sustained = high + grow*, so "fits now" means it still fits after many conversations.
+- **Ollama loads extra models (fixed).** Gemma 4's manifest adds a draft (speculative MTP) model with its own KV and compute, plus a vision projector. RAS now counts the draft's weights, its KV (all layers), its compute, and 360 MiB of projector compute. Before the fix it under-predicted Gemma 4 by up to 2.3 GiB.
+- **Ollama uses `-ub 1024` (fixed).** Sliding-window caches held window + 1024 cells (2,048 for Gemma 4), not + 512.
+- **MLX held about twice the KV (fixed, empirically).** The LM Studio MLX engine's footprint after a filled context was weights + ~2× KV + logits scratch: 9.77 GiB at 16k for an 8B model RAS had put at 7.60. MLX high is now weights + 2 × KV + 0.7 GiB + vocabulary × 8 KiB, the last term being f32 logits for a 2048-token prefill chunk, as with Gemma's 262k vocabulary. Possible causes: KV reallocation in 256-token steps with freed buffers kept by MLX's allocator, or LM Studio keeping a prompt-cache copy. Neither is established.
+- **Compute grows with context (fixed).** llama.cpp compute buffers grew 4–9 KiB per token (qwen 147 → 406 MiB from 4k to 32k); high adds 8 KiB per token.
+- **No pressure or swap in any run.** Every load stayed at *normal* pressure and the swap watchdog never fired.
+
+### Not covered yet
+
+- LM Studio's GGUF (llama.cpp) engine.
+- KV quantization (q8_0/q4_0) and flash attention off.
+- Multiple parallel slots.
+- Larger models: gpt-oss-20b, gemma-4-26B.
+- Contexts above 32k.
+- MLX conversation growth.
+- Out-of-sample MLX models.
+- Runs under memory pressure.
+- Other Macs.
+- `lms load --estimate-only` comparison: the harness didn't capture its output (LM Studio printed 6.02 GiB for DeepSeek 8B at 8k when run by hand; measured peak 7.34).
+
 ## 2026-12-14: available memory, local LLM fit, btop-style dashboard
 
 Same Mac (Apple M5, 24 GiB, macOS 27.0.1 26A434, Rust 1.100.1), ordinary desktop load (browser, Telegram, terminal, Stats), no inference runtime running. No model was loaded, no memory pressure was induced.
@@ -19,6 +89,7 @@ Same Mac (Apple M5, 24 GiB, macOS 27.0.1 26A434, Rust 1.100.1), ordinary desktop
 | gemma4 12B Q4_K_M + projector, 4096 | 7812 | 7206 | 544 | 544 | 132 | 8488 | 7852–8620 |
 
 KV matched exactly in every logged case, including Gemma 4's interleaved sliding-window layers (64 MiB global + 480 MiB SWA). Weights matched within 0.2% except Gemma 4, whose CPU + Metal *mapped* buffers exceed the file by 11%; whether those mappings overlap physically is unresolved. Logged sums omit the runner's own process memory, so they bound real use from below. MLX estimates have no logged ground truth here.
+- **Superseded LLM overhead.** The overhead range in the table above predates the load tests; the current model is in the section above.
 - **Dashboard.** Rendered `ras top` in a PTY through a VT100 emulator (pyte) at 80×24, 100×32, 120×40, 130×44 and 200×56: borders, braille graphs, per-core meters, memory, GPU, sys, LLM and process panels laid out without overlap. Exercised footprint sort, `/` filter, context doubling and KV switching; `q` left the alternate screen and restored the cursor every time.
 - **Cost.** 20 s steady-state window after startup, 120×40 PTY: `ras top --watch 2` 0.65% of one core, identical to the 860e1ec dashboard measured the same way minutes apart; `--watch 1` 1.40%. Footprint 6.5 MiB (peak 8.8 MiB). `ras llm` with 12 local models: 0.32 s wall, 5.3 MiB peak footprint. `ras` overview: 2.0 MiB peak footprint. `ras menu --watch 0.5 --count 3` exited cleanly; the native panels were not visually re-inspected.
 
