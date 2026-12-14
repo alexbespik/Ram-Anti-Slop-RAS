@@ -115,7 +115,8 @@ fn kv_cache_matches_llama_cpp_logged_sizes() {
 
 #[test]
 fn per_layer_heads_and_sliding_windows_follow_gguf_metadata() {
-    // Gemma 4 12B layout; Ollama logged 64 MiB global + 480 MiB SWA at n_ctx 4096.
+    // Gemma 4 12B layout. Ollama 0.31 (-ub 1024) logged 2048 SWA cells: 64 MiB
+    // global + 640 MiB SWA at n_ctx 4096 (older runs at -ub 512: 480 MiB).
     let heads: Vec<u32> = (0..48).map(|i| if i % 6 == 5 { 1 } else { 8 }).collect();
     let pattern: Vec<bool> = (0..48).map(|i| i % 6 != 5).collect();
     let m = model(&gguf(&[
@@ -134,7 +135,7 @@ fn per_layer_heads_and_sliding_windows_follow_gguf_metadata() {
             V::Bools(&pattern),
         ),
     ]));
-    assert_eq!(m.kv_bytes(4096, KvType::F16), Some(544 * MIB));
+    assert_eq!(m.kv_bytes(4096, KvType::F16), Some(704 * MIB));
     assert!(m.notes.is_empty());
     // Sliding layers stop growing past window + micro-batch.
     let long = m.kv_bytes(65536, KvType::F16).unwrap() - m.kv_bytes(32768, KvType::F16).unwrap();
@@ -272,6 +273,59 @@ fn ollama_digests_cannot_escape_the_blob_store() {
     assert_eq!(
         ollama_model(&root, &manifests, &path).unwrap().name,
         "evil:latest"
+    );
+    // A draft layer is loaded alongside: its weights and KV count, and so does
+    // llama-server's prompt cache.
+    let draft = llama("llama", 2, 8);
+    fs::write(root.join("blobs/sha256-cd34"), &draft).unwrap();
+    fs::write(
+        &path,
+        r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:ab12"},
+        {"mediaType":"application/vnd.ollama.image.draft","digest":"sha256:cd34"}]}"#,
+    )
+    .unwrap();
+    let m = ollama_model(&root, &manifests, &path).unwrap();
+    assert_eq!(
+        m.weights,
+        (llama("llama", 32, 8).len() + draft.len()) as u64
+    );
+    assert_eq!(m.kv_bytes(8192, KvType::F16), Some(34 * 32 * MIB));
+    let need = m.need(8192, KvType::F16);
+    assert_eq!(
+        (need.growth, need.sustained),
+        (
+            LLAMA_SERVER_PROMPT_CACHE,
+            need.high + LLAMA_SERVER_PROMPT_CACHE
+        )
+    );
+}
+
+#[test]
+fn prompt_cache_growth_decides_the_verdict() {
+    let need = Need {
+        context: 8192,
+        kv: Some(GIB),
+        low: 5 * GIB,
+        high: 6 * GIB,
+        growth: 8 * GIB,
+        sustained: 14 * GIB,
+    };
+    let c = Capacity {
+        headroom: 10 * GIB,
+        tight: 12 * GIB,
+        machine: 18 * GIB,
+        gpu: Some(17 * GIB),
+    };
+    // Loading alone fits the headroom; a day of conversations would not.
+    assert_eq!(need.verdict(&c), Verdict::CloseApps);
+    assert_eq!(
+        Need {
+            growth: 0,
+            sustained: 6 * GIB,
+            ..need
+        }
+        .verdict(&c),
+        Verdict::Fits
     );
 }
 

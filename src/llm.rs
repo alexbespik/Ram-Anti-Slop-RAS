@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const GUIDE: &str = "llm: weights = model file bytes (GGUF tensor data incl. header; MLX/safetensors shard sizes; vision projectors added when found beside a GGUF or in an Ollama manifest). KV cache = Σ over attention layers of kv_heads × (key_len + value_len) × cells × element bytes, from GGUF metadata or config.json. Cells = context padded to 256; sliding-window layers hold min(context, window), plus llama.cpp's 512-token micro-batch for GGUF. Recurrent or convolution layers hold no KV; their small state is not counted. MLA (latent attention) KV is not modeled: shown unavailable. Element bytes: f16 2, q8_0 34/32, q4_0 18/32. Overhead is a heuristic range: 0.10 GiB to 0.35 GiB + vocab × 2 KiB (GGUF: f32 logits for a 512-token batch) or × 4 KiB (MLX: bf16 logits for a 2048-token prefill chunk). fit compares the high end with headroom (available − reserve: fits now), then available + estimated compression with no reserve (tight: expect pressure), then the low end with the machine limit (physical − wired − reserve: close apps), all capped by Metal's recommended working set for full GPU offload (over GPU). Running models are already counted as in use. Process matches use names only.";
+pub const GUIDE: &str = "llm: weights = model file bytes (GGUF tensor data incl. header; MLX/safetensors shard sizes; vision projectors added when found beside a GGUF or in an Ollama manifest). KV cache = Σ over attention layers of kv_heads × (key_len + value_len) × cells × element bytes, from GGUF metadata or config.json. Cells = context padded to 256; sliding-window layers hold min(context, window), plus a 1024-token micro-batch for GGUF (Ollama's -ub 1024; llama.cpp's default 512 is smaller). Recurrent or convolution layers hold no KV; their small state is not counted. MLA (latent attention) KV is not modeled: shown unavailable. Element bytes: f16 2, q8_0 34/32, q4_0 18/32. Overhead is a range fitted to filled-context load tests: low 0.10 GiB; high for GGUF 0.35 GiB + vocab × 2 KiB + 8 KiB per context token (llama.cpp compute buffers grew 4–9 KiB/token), for MLX 0.7 GiB + vocab × 8 KiB (f32 logits of a 2048-token prefill chunk) + the KV size again (LM Studio's MLX engine held ~2× KV once filled). A GGUF vision projector adds 360 MiB of encoder compute. Ollama models add their manifest's draft (speculative) model with its KV and compute (vocab × 1 KiB + 4 KiB per context token), and growth up to 8 GiB: llama-server keeps the previous conversation's state in a RAM prompt cache whenever a new one starts (default --cache-ram 8192 MiB). sustained = high + growth. fit compares sustained with headroom (available − reserve: fits now), then available + estimated compression with no reserve (tight: expect pressure), then the low end with the machine limit (physical − wired − reserve: close apps), all capped by Metal's recommended working set for full GPU offload (over GPU). Running models are already counted as in use. Process matches use names only.";
 
 /// Element storage per 32 values, in bytes.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
@@ -76,7 +76,25 @@ pub struct Model {
     #[serde(skip)]
     pub layers: Result<Vec<Layer>, &'static str>,
     pub notes: Vec<&'static str>,
+    /// Host memory the runtime may add as conversations change (saved prompt
+    /// states), up to this cap. Known for Ollama's llama-server only.
+    pub prompt_cache: Option<u64>,
+    /// Extra runtime buffers outside the main model's compute graph: a draft
+    /// model's compute (bytes, bytes per context token) and vision encoders.
+    #[serde(skip)]
+    pub extra_overhead: (u64, u64),
 }
+
+/// llama.cpp micro-batch that sliding-window caches add to their window.
+/// Ollama 0.31 runs llama-server with `-ub 1024`; the default 512 is smaller.
+const UBATCH: u64 = 1024;
+/// llama-server's own worst-case estimate for Gemma 4's vision/audio projector
+/// compute was 359 MiB.
+const PROJECTOR_OVERHEAD: u64 = 360 << 20;
+
+/// llama-server's default `--cache-ram` (MiB), which Ollama 0.31 does not override.
+/// Measured: +0.8 GiB per new 15k-token conversation with a 16k context.
+pub const LLAMA_SERVER_PROMPT_CACHE: u64 = 8 * GIB;
 
 fn pad(context: u64) -> u64 {
     context.div_ceil(256) * 256
@@ -96,14 +114,18 @@ impl Model {
         Some((elements * kv.bytes_per_32()).div_ceil(32))
     }
 
+    /// Runtime overhead range beyond weights and KV.
+    /// GGUF (llama.cpp): f32 logits for a micro-batch, 2 KiB per vocabulary entry.
+    /// MLX: f32 logits for a 2048-token prefill chunk, 8 KiB per vocabulary entry,
+    /// plus 0.7 GiB; fitted to filled-context peaks in LM Studio (see VALIDATION.md).
     pub fn overhead(&self) -> (u64, u64) {
-        let per_token = match self.format {
-            Format::Gguf => 2048,
-            _ => 4096,
+        let (base, per_token) = match self.format {
+            Format::Gguf => (35 * GIB / 100, 2048),
+            _ => (7 * GIB / 10, 8192),
         };
         let high = self
             .vocab
-            .map_or(GIB, |v| 35 * GIB / 100 + v.saturating_mul(per_token));
+            .map_or(2 * GIB, |v| base + v.saturating_mul(per_token));
         (GIB / 10, high)
     }
 
@@ -111,11 +133,23 @@ impl Model {
         let (low, high) = self.overhead();
         let cache = self.kv_bytes(context, kv);
         let base = self.weights + cache.unwrap_or(0);
+        let (fixed, per_token) = self.extra_overhead;
+        let growing = match self.format {
+            // llama.cpp compute buffers grew ~4–9 KiB per context token in its logs.
+            Format::Gguf => pad(context) * 8192,
+            // MLX in LM Studio held about twice the KV size once a context was filled
+            // (cache growth by reallocation; buffers retained). Measured, cause unproven.
+            _ => cache.unwrap_or(0),
+        };
+        let high = base + high + fixed + growing + pad(context) * per_token;
+        let growth = self.prompt_cache.unwrap_or(0);
         Need {
             context,
             kv: cache,
             low: base + low,
-            high: base + high,
+            high,
+            growth,
+            sustained: high + growth,
         }
     }
 
@@ -124,7 +158,7 @@ impl Model {
     pub fn max_context(&self, cap: u64, kv: KvType) -> Option<u64> {
         let limit = self.context_length?.max(256);
         self.kv_bytes(256, kv)?;
-        let fits = |c| self.need(c, kv).high <= cap;
+        let fits = |c| self.need(c, kv).sustained <= cap;
         if !fits(256) {
             return None;
         }
@@ -144,8 +178,13 @@ impl Model {
 pub struct Need {
     pub context: u64,
     pub kv: Option<u64>,
+    /// Right after loading and filling the context.
     pub low: u64,
     pub high: u64,
+    /// Further growth the runtime may accumulate over many conversations.
+    pub growth: u64,
+    /// high + growth: what verdicts and max context use.
+    pub sustained: u64,
 }
 
 /// Limits a full-GPU load is compared against, in bytes.
@@ -212,13 +251,14 @@ impl Verdict {
 impl Need {
     pub fn verdict(&self, c: &Capacity) -> Verdict {
         let gpu = c.gpu.unwrap_or(u64::MAX);
-        if self.high <= c.now() {
+        let low = self.low + self.growth;
+        if self.sustained <= c.now() {
             Verdict::Fits
-        } else if self.high <= c.cap(c.tight) {
+        } else if self.sustained <= c.cap(c.tight) {
             Verdict::Tight
-        } else if self.low <= c.best() {
+        } else if low <= c.best() {
             Verdict::CloseApps
-        } else if self.low <= c.machine && self.low > gpu {
+        } else if low <= c.machine && self.low > gpu {
             Verdict::OverGpu
         } else {
             Verdict::TooBig
@@ -270,6 +310,18 @@ pub fn is_inference(name: &str) -> bool {
 // ── Model metadata ─────────────────────────────────────────────────────────
 
 fn from_gguf(path: &Path, name: String, source: &'static str, extra: u64) -> Result<Model, String> {
+    gguf_model(path, name, source, extra, false)
+}
+
+/// `draft`: speculative-decoding draft models keep KV for every layer even when
+/// they declare shared KV layers (matched llama.cpp's logged cache sizes).
+fn gguf_model(
+    path: &Path,
+    name: String,
+    source: &'static str,
+    extra: u64,
+    draft: bool,
+) -> Result<Model, String> {
     use gguf::Value;
     let header = gguf::read(path).map_err(|e| e.to_string())?;
     let kv = &header.kv;
@@ -314,7 +366,11 @@ fn from_gguf(path: &Path, name: String, source: &'static str, extra: u64) -> Res
         if get("ssm.state_size").is_some() {
             notes.push("recurrent state not counted");
         }
-        let shared = int("attention.shared_kv_layers").unwrap_or(0) as usize;
+        let shared = if draft {
+            0
+        } else {
+            int("attention.shared_kv_layers").unwrap_or(0) as usize
+        };
         let mut layers = Vec::with_capacity(count);
         for i in 0..count.saturating_sub(shared) {
             let heads = per_layer("attention.head_count", i).ok_or("missing head_count")?;
@@ -339,7 +395,7 @@ fn from_gguf(path: &Path, name: String, source: &'static str, extra: u64) -> Res
                 kv_heads,
                 key_len,
                 value_len,
-                window: sliding.then(|| window.unwrap_or(0) + 512),
+                window: sliding.then(|| window.unwrap_or(0) + UBATCH),
             });
         }
         Ok(layers)
@@ -358,6 +414,8 @@ fn from_gguf(path: &Path, name: String, source: &'static str, extra: u64) -> Res
         vocab,
         layers,
         notes,
+        prompt_cache: None,
+        extra_overhead: (if extra > 0 { PROJECTOR_OVERHEAD } else { 0 }, 0),
     })
 }
 
@@ -525,6 +583,8 @@ fn from_config(dir: &Path, name: String, source: &'static str) -> Result<Model, 
         vocab: int("vocab_size"),
         layers,
         notes,
+        prompt_cache: None,
+        extra_overhead: (0, 0),
     })
 }
 
@@ -749,7 +809,23 @@ fn ollama_model(root: &Path, manifests: &Path, manifest: &Path) -> Result<Model,
         [_, ns, model, tag] => format!("{ns}/{model}:{tag}"),
         _ => file_name(manifest),
     };
-    from_gguf(&model, name, "ollama", projector)
+    let mut main = from_gguf(&model, name, "ollama", projector)?;
+    // Ollama loads a manifest's draft (MTP assistant) model alongside, with its own KV.
+    if let Some(path) = blob("application/vnd.ollama.image.draft") {
+        let draft = gguf_model(&path, String::new(), "ollama", 0, true)?;
+        main.weights += draft.weights;
+        // Its own compute graph: logged 0.23–0.32 GiB for Gemma 4's assistant.
+        main.extra_overhead.0 += draft.vocab.unwrap_or(1 << 18) * 1024;
+        main.extra_overhead.1 += 4096;
+        match (&mut main.layers, draft.layers) {
+            (Ok(layers), Ok(extra)) => layers.extend(extra),
+            (layers, Err(e)) => *layers = Err(e),
+            _ => {}
+        }
+        main.notes.push("includes Ollama's speculative draft model");
+    }
+    main.prompt_cache = Some(LLAMA_SERVER_PROMPT_CACHE);
+    Ok(main)
 }
 
 #[cfg(test)]

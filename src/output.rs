@@ -276,6 +276,10 @@ pub fn human(out: &mut impl Write, s: &Snapshot, topic: Topic, explain: bool) ->
     Ok(())
 }
 
+pub fn growth(bytes: u64) -> String {
+    if bytes == 0 { "—".into() } else { gib(bytes) }
+}
+
 /// Compact token counts: 8192 → 8k.
 pub fn tokens(n: Option<u64>) -> String {
     match n {
@@ -375,8 +379,17 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
         ),
         String::new(),
         format!(
-            "{:<34} {:<5} {:<6} {:>8} {:>6} {:>11}  {:<10} {:>6} {:>6}",
-            "Model", "Store", "Quant", "Weights", "KV", "Need GiB", "Fit", "ctx now", "best"
+            "{:<34} {:<5} {:<6} {:>8} {:>6} {:>11} {:>6}  {:<10} {:>6} {:>6}",
+            "Model",
+            "Store",
+            "Quant",
+            "Weights",
+            "KV",
+            "Need GiB",
+            "+grow",
+            "Fit",
+            "ctx now",
+            "best"
         ),
     ];
     let rows = view.rows(s);
@@ -404,13 +417,14 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
             other => other,
         };
         lines.push(format!(
-            "{:<34.34} {:<5} {:<6.6} {:>8} {:>6} {:>11}  {:<10} {:>6} {:>6} {marks}",
+            "{:<34.34} {:<5} {:<6.6} {:>8} {:>6} {:>11} {:>6}  {:<10} {:>6} {:>6} {marks}",
             m.name,
             source,
             m.quant.as_deref().unwrap_or("?"),
             gib(m.weights),
             a.need.kv.map_or_else(|| "?".into(), gib),
             format!("{}–{}", gib(a.need.low), gib(a.need.high)),
+            growth(a.need.growth),
             a.verdict.label(),
             tokens(a.max_context_now),
             tokens(a.max_context_best),
@@ -428,7 +442,7 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
     lines.push(String::new());
     lines.extend(running_lines(s));
     lines.push(
-        "Need = weights + KV + runtime overhead range. Fit uses the high end; running models are already in use. Estimates, not guarantees."
+        "Need = weights + KV + overhead right after filling the context. +grow = memory the runtime can add over later conversations (Ollama's prompt cache). Fit and ctx use need high + grow; running models are already in use. Estimates, not guarantees."
             .into(),
     );
     lines

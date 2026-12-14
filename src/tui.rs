@@ -29,8 +29,22 @@ impl Drop for Terminal {
 
 const MIN_W: usize = 80;
 const MIN_H: usize = 24;
-const LABEL: Color = Color::DarkGrey;
+// Only the terminal's 16 ANSI colours, so the dashboard follows the user's
+// palette. Bright black (ANSI 8) is too faint on dark translucent profiles,
+// so labels use cyan and only empty meter cells stay subdued.
+const LABEL: Color = Color::DarkCyan;
 const VALUE: Color = Color::White;
+const EMPTY: Color = Color::DarkBlue;
+
+/// Pressure level colour: the kernel's own health signal, never capacity.
+fn pressure_color(level: Option<&str>) -> Color {
+    match level {
+        Some("normal") => Color::Green,
+        Some("warning") => Color::Yellow,
+        Some("critical") => Color::Red,
+        _ => Color::Grey,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Style {
@@ -215,7 +229,7 @@ fn meter(c: &mut Canvas, x: usize, y: usize, w: usize, f: Option<f64>, color: Co
         let filled = eighths.saturating_sub(i * 8).min(8);
         let (ch, style) = match filled {
             8 => ('█', fg(color)),
-            0 => ('·', fg(LABEL)),
+            0 => ('·', fg(EMPTY)),
             n => (PARTS[n], fg(color)),
         };
         c.set(x + i, y, ch, style);
@@ -328,8 +342,8 @@ fn verdict_color(v: Verdict) -> Color {
     match v {
         Verdict::Fits => Color::Green,
         Verdict::Tight => Color::Yellow,
-        Verdict::CloseApps => Color::DarkYellow,
-        Verdict::OverGpu => Color::Magenta,
+        Verdict::CloseApps => Color::Magenta,
+        Verdict::OverGpu => Color::DarkRed,
         Verdict::TooBig => Color::Red,
     }
 }
@@ -513,12 +527,17 @@ impl Dashboard {
         let (m, b) = (&f.memory, &f.budget);
         let pressure = f.pressure.unwrap_or("n/a");
         let alarm = matches!(pressure, "warning" | "critical");
-        c.frame(
-            r,
-            "mem",
-            &format!("{} GiB · pressure {pressure}", gib(m.physical)),
-            Color::Yellow,
-        );
+        let prefix = format!("{} GiB · pressure ", gib(m.physical));
+        c.frame(r, "mem", &format!("{prefix}{pressure}"), Color::Yellow);
+        // Re-paint the level in its colour: "╭─mem " then the extra text.
+        let x = r.x + 2 + "mem ".len() + prefix.chars().count();
+        if x + pressure.len() < r.x + r.w - 1 {
+            let style = Style {
+                fg: pressure_color(f.pressure),
+                bold: true,
+            };
+            c.text(x, r.y, pressure.len(), pressure, style);
+        }
         let inner = r.inner();
         let frac = |n: u64| Some(n as f64 / m.physical as f64);
         let bar_w = inner.w.saturating_sub(22).min(30);
@@ -566,7 +585,14 @@ impl Dashboard {
                 label(&format!(" GiB ({} reserved)", gib(b.reserve))),
             ],
             vec![
-                label("Swap "),
+                (
+                    format!("● {pressure}"),
+                    Style {
+                        fg: pressure_color(f.pressure),
+                        bold: true,
+                    },
+                ),
+                label(" · swap "),
                 (
                     f.swap.map_or_else(|| "n/a".into(), |x| gib(x.used)),
                     fg(if f.swap.is_some_and(|x| x.used > 0) {
@@ -575,9 +601,9 @@ impl Dashboard {
                         VALUE
                     }),
                 ),
-                label(" GiB · +"),
+                label(" · +"),
                 value(b.compressible.map_or_else(|| "n/a".into(), gib)),
-                label(" compressible"),
+                label(" compress"),
             ],
         ];
         let shown = rows.len().min(inner.h);
@@ -762,12 +788,12 @@ impl Dashboard {
             );
             return;
         }
-        let name_w = inner.w.saturating_sub(57).clamp(12, 60);
+        let name_w = inner.w.saturating_sub(64).clamp(12, 60);
         // The header only pays off when at least two models fit below it.
         if left >= 3 {
             let header = format!(
-                "{:<name_w$} {:<7} {:>7} {:>13}  {:<10} {:>6} {:>6}",
-                "model", "quant", "weights", "need GiB", "fit", "ctx now", "best"
+                "{:<name_w$} {:<7} {:>7} {:>13}  {:>6} {:<10} {:>6} {:>6}",
+                "model", "quant", "weights", "need GiB", "+grow", "fit", "ctx now", "best"
             );
             c.spans(inner, row, &[(&header, fg(LABEL))]);
             row += 1;
@@ -800,6 +826,14 @@ impl Dashboard {
                             format!("{}–{}", gib(a.need.low), gib(a.need.high))
                         ),
                         fg(VALUE),
+                    ),
+                    (
+                        &format!("{:>6} ", crate::output::growth(a.need.growth)),
+                        fg(if a.need.growth > 0 {
+                            Color::Yellow
+                        } else {
+                            LABEL
+                        }),
                     ),
                     (
                         &format!("{:<10} ", a.verdict.label()),
