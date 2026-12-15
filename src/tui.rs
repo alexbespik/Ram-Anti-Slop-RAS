@@ -341,8 +341,10 @@ fn celsius(v: Option<f64>) -> String {
 fn verdict_color(v: Verdict) -> Color {
     match v {
         Verdict::Fits => Color::Green,
-        Verdict::Tight => Color::Yellow,
+        Verdict::Compresses => Color::Yellow,
+        Verdict::Pressure => Color::DarkYellow,
         Verdict::CloseApps => Color::Magenta,
+        Verdict::Outgrows => Color::DarkMagenta,
         Verdict::OverGpu => Color::DarkRed,
         Verdict::TooBig => Color::Red,
     }
@@ -543,7 +545,23 @@ impl Dashboard {
         let bar_w = inner.w.saturating_sub(22).min(30);
         let label = |text: &str| (text.to_owned(), fg(LABEL));
         let value = |text: String| (text, fg(VALUE));
+        // Linux semantics: used = total − available; available = free + reclaimable cache.
+        let onsets = m.pressure(b).forecast(m.physical, 0);
+        let at = |n: Option<u64>| n.map_or_else(|| "–".into(), gib);
         let rows: [Vec<(String, Style)>; 6] = [
+            vec![
+                label("Used      "),
+                value(format!("{:>6}", gib(b.in_use))),
+                label(" GiB "),
+            ],
+            vec![
+                label("  apps "),
+                value(gib(m.anonymous.saturating_sub(b.purgeable))),
+                label(" · wired "),
+                value(gib(m.wired)),
+                label(" · comp "),
+                value(gib(m.compressor)),
+            ],
             vec![
                 label("Available "),
                 (
@@ -564,25 +582,10 @@ impl Dashboard {
                 value(gib(b.purgeable)),
             ],
             vec![
-                label("In use    "),
-                value(format!("{:>6}", gib(b.in_use))),
-                label(" GiB "),
-            ],
-            vec![
-                label("  apps "),
-                value(gib(m.anonymous.saturating_sub(b.purgeable))),
-                label(" · wired "),
-                value(gib(m.wired)),
-                label(" · comp "),
-                value(gib(m.compressor)),
-            ],
-            vec![
-                label("Headroom  "),
-                (
-                    format!("{:>6}", gib(b.headroom)),
-                    fg(if b.headroom > 0 { VALUE } else { Color::Red }),
-                ),
-                label(&format!(" GiB ({} reserved)", gib(b.reserve))),
+                label("Room to compress "),
+                value(at(onsets.compression_at)),
+                label(" · swap "),
+                value(at(onsets.swap_at)),
             ],
             vec![
                 (
@@ -613,15 +616,22 @@ impl Dashboard {
         }
         let bar_x = inner.x + 21;
         if bar_w >= 4 {
-            meter(c, bar_x, inner.y, bar_w, frac(b.available), Color::Green);
+            meter(
+                c,
+                bar_x,
+                inner.y,
+                bar_w,
+                frac(b.in_use),
+                heat(b.in_use as f64 / m.physical as f64),
+            );
             if inner.h > 2 {
                 meter(
                     c,
                     bar_x,
                     inner.y + 2,
                     bar_w,
-                    frac(b.in_use),
-                    heat(b.in_use as f64 / m.physical as f64),
+                    frac(b.available),
+                    Color::Green,
                 );
             }
         }
@@ -632,7 +642,7 @@ impl Dashboard {
             }
             self.mem.draw(c, graph.rows(alarm as usize), 100., None);
         }
-        c.footer(r, "in use %");
+        c.footer(r, "used % (total − available)");
     }
 
     fn gpu_box(&self, c: &mut Canvas, r: Rect, s: &Snapshot) {
@@ -744,11 +754,13 @@ impl Dashboard {
 
     fn llm_box(&self, c: &mut Canvas, r: Rect, s: &Snapshot) {
         let cap = LlmView::capacity(s);
+        let at = |n: Option<u64>| n.map_or_else(|| "–".into(), gib);
         let extra = format!(
-            "ctx {} {} · now {} · apps closed {} · Metal {} GiB",
+            "ctx {} {} · load before compress {} · swap {} · apps closed {} · Metal {} GiB",
             tokens(Some(self.llm.context)),
             self.llm.kv.name(),
-            gib(cap.headroom),
+            at(cap.onsets.compression_at),
+            at(cap.onsets.swap_at),
             gib(cap.machine),
             cap.gpu.map_or_else(|| "n/a".into(), gib)
         );
@@ -836,7 +848,7 @@ impl Dashboard {
                         }),
                     ),
                     (
-                        &format!("{:<10} ", a.verdict.label()),
+                        &format!("{:<10.10} ", a.outcome()),
                         Style {
                             fg: verdict_color(a.verdict),
                             bold: true,
@@ -856,13 +868,7 @@ impl Dashboard {
         if overflow && space > 0 {
             let more = rows.len() + 1 - space;
             let mut spans = vec![(format!("+{more} more · {} models:", rows.len()), fg(LABEL))];
-            for v in [
-                Verdict::Fits,
-                Verdict::Tight,
-                Verdict::CloseApps,
-                Verdict::OverGpu,
-                Verdict::TooBig,
-            ] {
+            for v in Verdict::ALL {
                 let n = rows.iter().filter(|(_, a)| a.verdict == v).count();
                 if n > 0 {
                     spans.push((

@@ -55,6 +55,7 @@ pub fn verdict(f: &ras::Frame) -> &'static str {
 fn memory(s: &Snapshot) -> Vec<String> {
     let f = &s.vm;
     let (m, b, r) = (&f.memory, &f.budget, &f.rates);
+    let onsets = m.pressure(b).forecast(m.physical, 0);
     vec![
         format!(
             "RAM {} GiB   pressure {}   swap {} / {} GiB",
@@ -89,7 +90,13 @@ fn memory(s: &Snapshot) -> Vec<String> {
             optional(b.stretch)
         ),
         format!(
-            "In use      {:>6} GiB  apps {} + wired {} + compressor {} + other {}",
+            "Load before {:>6} GiB  compression · pressure {} · swap {} (GPU/wired memory, XNU thresholds)",
+            optional(onsets.compression_at),
+            optional(onsets.warning_at),
+            optional(onsets.swap_at)
+        ),
+        format!(
+            "Used        {:>6} GiB  total − available = apps {} + wired {} + compressor {} + other {}",
             gib(b.in_use),
             gib(m.anonymous.saturating_sub(b.purgeable)),
             gib(m.wired),
@@ -364,22 +371,23 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
     let b = &s.vm.budget;
     let mut lines = vec![
         format!(
-            "Local models · context {} · KV {} · reserve {} GiB · pressure {}",
+            "Local models · context {} · KV {} · pressure {}",
             tokens(Some(view.context)),
             view.kv.name(),
-            gib(b.reserve),
             s.vm.pressure.unwrap_or("n/a")
         ),
         format!(
-            "Capacity GiB: now {} · tight {} (reserve + compression) · apps closed {} · Metal working set {}",
-            gib(c.headroom),
-            gib(c.tight),
+            "Load GiB before: compression {} · pressure {} · swap {} · apps closed {} (− {} GiB reserve) · Metal working set {}",
+            optional(c.onsets.compression_at),
+            optional(c.onsets.warning_at),
+            optional(c.onsets.swap_at),
             gib(c.machine),
+            gib(b.reserve),
             optional(c.gpu)
         ),
         String::new(),
         format!(
-            "{:<34} {:<5} {:<6} {:>8} {:>6} {:>11} {:>6}  {:<10} {:>6} {:>6}",
+            "{:<34} {:<5} {:<6} {:>8} {:>6} {:>11} {:>6}  {:<11} {:>6} {:>6}",
             "Model",
             "Store",
             "Quant",
@@ -387,7 +395,7 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
             "KV",
             "Need GiB",
             "+grow",
-            "Fit",
+            "If loaded",
             "ctx now",
             "best"
         ),
@@ -417,7 +425,7 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
             other => other,
         };
         lines.push(format!(
-            "{:<34.34} {:<5} {:<6.6} {:>8} {:>6} {:>11} {:>6}  {:<10} {:>6} {:>6} {marks}",
+            "{:<34.34} {:<5} {:<6.6} {:>8} {:>6} {:>11} {:>6}  {:<11} {:>6} {:>6} {marks}",
             m.name,
             source,
             m.quant.as_deref().unwrap_or("?"),
@@ -425,7 +433,7 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
             a.need.kv.map_or_else(|| "?".into(), gib),
             format!("{}–{}", gib(a.need.low), gib(a.need.high)),
             growth(a.need.growth),
-            a.verdict.label(),
+            a.outcome(),
             tokens(a.max_context_now),
             tokens(a.max_context_best),
         ));
@@ -442,7 +450,7 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
     lines.push(String::new());
     lines.extend(running_lines(s));
     lines.push(
-        "Need = weights + KV + overhead right after filling the context. +grow = memory the runtime can add over later conversations (Ollama's prompt cache). Fit and ctx use need high + grow; running models are already in use. Estimates, not guarantees."
+        "Need = weights + KV + overhead right after filling the context. +grow = what the runtime adds over later turns and conversations (prompt caches, checkpoints). If loaded = macOS's response to need high + grow now, from its own compressor thresholds: fits now (free memory and file cache), compresses (idle apps, normal pressure), pressure (warning), swaps N GiB (close apps first). ctx now = largest context that keeps pressure normal without swap; best = with other apps closed. Running models are already in use. Estimates, not guarantees."
             .into(),
     );
     lines

@@ -30,6 +30,7 @@ impl Frame {
         let m = &self.memory;
         let b = &self.budget;
         let r = &self.rates;
+        let onsets = m.pressure(b).forecast(m.physical, 0);
         let metric =
             |key, value: Option<Reading>, unit, source, quality, method, limitations| Metric {
                 key,
@@ -138,6 +139,9 @@ impl Frame {
             Metric { scope: "policy", access: "local", ..metric("reserve", bytes(b.reserve), "bytes", "--reserve or default", "derived", "GiB × 2^30, rounded up", "Planning margin only; no OS reservation.") },
             estimate("headroom", Some(b.headroom), "max(0, available − reserve)", "Additional allocation estimate without swap or compression; not a GPU or wired limit."),
             estimate("stretch", b.stretch, "max(0, available + compressible − reserve)", "Includes compressing idle apps; expect pressure and slower app switches."),
+            estimate("load_before_compression", onsets.compression_at, "wired demand until file cache reaches vm_page_filecache_min = ANC × 10/27", "Early bound: in the edge tests the kernel kept evicting cache to ~2 GiB before compressing."),
+            estimate("load_before_pressure", onsets.warning_at, "wired demand until ANC < compressor (XNU macOS warning threshold)", "Assumes eviction to a 2 GiB cache floor, then idle anonymous memory compressing at the current ratio; new model memory treated as incompressible."),
+            estimate("load_before_swap", onsets.swap_at, "wired demand until ANC < 0.4 × (ANC + compressor) (XNU swap threshold)", "Same model as load_before_pressure. Anonymous (host) demand stays in ANC and reaches the thresholds later."),
             rate("pageins", r.pageins, "pageins"), rate("pageouts", r.pageouts, "pageouts"),
             rate("swapins", r.swapins, "swapins"), rate("swapouts", r.swapouts, "swapouts"),
             rate("compressions", r.compressions, "compressions"), rate("decompressions", r.decompressions, "decompressions"),

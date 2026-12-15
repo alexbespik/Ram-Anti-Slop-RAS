@@ -12,7 +12,7 @@ run it only when you mean to, with the Ollama server's log redirected to OLLAMA_
     python3 validation/llm_fit.py lmstudio deepseek/deepseek-r1-0528-qwen3-8b 8192 --ras-name DeepSeek-R1
     python3 validation/llm_fit.py ollama qwen2.5-coder:7b 16384 --conversations 4
 """
-import json, os, subprocess, threading, time, statistics, urllib.request, glob, sys, argparse
+import json, os, re, subprocess, threading, time, statistics, urllib.request, urllib.error, glob, sys, argparse
 
 RAS = os.environ.get("RAS", os.path.expanduser("~/.local/bin/ras"))
 OLLAMA_LOG = os.environ.get("OLLAMA_LOG", "/tmp/ollama.log")
@@ -59,17 +59,88 @@ class Meter:
             except ValueError:
                 continue
             m = j["metrics"]
-            v = lambda k: m[k]["value"]
+            v = lambda k: m.get(k, {}).get("value")
             rows = {(r["pid"], r["name"]): r["footprint"] for r in j.get("process", {}).get("rows", [])}
-            self.samples.append(dict(t=time.time(), in_use=v("in_use"), available=v("available"), wired=v("wired"),
-                                     file_cache=v("file_cache"), compressor=v("compressor"),
-                                     pressure=v("pressure"), swap=v("swap_used") or 0, procs=rows))
+            sample = {k: v(k) for k in VM_FIELDS}
+            sample.update(t=time.time(), pressure=v("pressure"), swap=v("swap_used") or 0, procs=rows)
+            self.samples.append(sample)
 
     def window(self, t0, t1):
         return [s for s in self.samples if t0 <= s["t"] <= t1]
 
+    def dump(self, path, t0, t1, base_in_use):
+        """Raw VM time series of one test (no process names), for threshold analysis."""
+        with open(path, "w") as f:
+            for s in self.window(t0, t1):
+                row = {k: v for k, v in s.items() if k != "procs"}
+                row["demand"] = s["in_use"] - base_in_use
+                f.write(json.dumps(row) + "\n")
+
     def stop(self):
         self.proc.terminate()
+
+
+# Metrics recorded per sample; pressure_input is XNU's AVAILABLE_NON_COMPRESSED_MEMORY
+# (active + inactive + free + speculative), which drives pressure levels and swap.
+VM_FIELDS = ("in_use", "available", "wired", "file_cache", "file_backed", "anonymous", "compressor",
+             "logical_compressed", "active", "inactive", "mach_free", "speculative", "purgeable",
+             "pressure_input", "compressions", "decompressions", "swapins", "swapouts", "pageouts")
+RUNS = os.environ.get("RAS_RUNS", "/tmp/ras-runs")
+
+
+class Guard:
+    """Unloads the model when a limit is crossed, checked every 0.25 s.
+
+    Ordinary tests stop at any pressure above normal or 512 MiB of new swap. Edge tests
+    (--edge) observe compression, warning pressure and swap onset on purpose: they stop
+    only at critical pressure or `swap_limit` bytes of new swap."""
+
+    def __init__(self, meter, engine, edge=False, swap_limit=1 << 30):
+        self.meter, self.engine, self.edge, self.swap_limit = meter, engine, edge, swap_limit
+        self.swap0 = meter.samples[-1]["swap"]
+        self.tripped = None
+        self.done = threading.Event()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def reason(self, s):
+        swap = s["swap"] - self.swap0
+        if self.edge:
+            if s["pressure"] == "critical" or swap > self.swap_limit:
+                return f"pressure {s['pressure']}, swap +{swap >> 20} MiB"
+        elif s["pressure"] != "normal" or swap > 512 << 20:
+            return f"pressure {s['pressure']}, swap +{swap >> 20} MiB"
+        return None
+
+    def _watch(self):
+        while not self.done.wait(0.25):
+            why = self.reason(self.meter.samples[-1])
+            if why:
+                self.tripped = why
+                self.engine.unload()
+                return
+
+    def stop(self):
+        self.done.set()
+
+
+def onsets(samples, base):
+    """Demand (rise in in-use) at the first sample of each memory-pressure event, plus that sample's VM state."""
+    b = {k: median(base, k) for k in ("in_use", "logical_compressed", "swap")}
+    events = {
+        # 128 MiB more data in the compressor than before the load: idle pages are being compressed.
+        "compression": lambda s: s["logical_compressed"] - b["logical_compressed"] > 128 << 20,
+        "warning": lambda s: s["pressure"] in ("warning", "critical"),
+        "critical": lambda s: s["pressure"] == "critical",
+        "swap": lambda s: s["swap"] > b["swap"] or (s["swapouts"] or 0) > 0,
+    }
+    out = {}
+    for name, hit in events.items():
+        s = next((s for s in samples if hit(s)), None)
+        if s:
+            out[name] = dict(demand=s["in_use"] - b["in_use"], pressure_input=s["pressure_input"],
+                             compressor=s["compressor"], file_cache=s["file_cache"], free=s["mach_free"],
+                             wired=s["wired"])
+    return out
 
 
 def median(samples, key):
@@ -91,10 +162,53 @@ def prediction(match, ctx, kv="f16"):
     raise LookupError("model not found by ras llm")
 
 
+class TooLong(Exception):
+    """The server rejected a prompt longer than its context; `tokens` is the prompt's length."""
+
+    def __init__(self, tokens):
+        self.tokens = tokens
+
+
 def post(url, body, timeout=1800):
     req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")
+        # llama-server's count; LM Studio nests llama-server's JSON error inside a string.
+        tokens = re.search(r'n_prompt_tokens\\?"\s*:\s*(\d+)', detail)
+        if tokens:
+            raise TooLong(int(tokens.group(1))) from None
+        # LM Studio's MLX engine rejects an over-long prompt without its length.
+        if "greater than the context length" in detail:
+            raise TooLong(None) from None
+        raise RuntimeError(f"HTTP {e.code}: {detail[:500]}") from None
+
+
+def fill_context(engine, ctx, fill, offset=0):
+    """Send ≈ fill × ctx tokens of corpus text; returns the prompt token count the server reported.
+
+    Characters per token vary across the corpus (prose vs code), so a too-long prompt is shrunk by
+    the server's own count and resent. llama-server rejects an over-long prompt with its exact
+    length before processing it, so LM Studio's GGUF engine is calibrated that way: a probe prompt
+    would leave its own context checkpoints in the slot. Other engines use a short probe."""
+    chars = None
+    if isinstance(engine, LMStudio):
+        try:
+            engine.complete(text(ctx * 8, offset), ctx, n=1)
+        except TooLong as e:
+            if e.tokens:
+                chars = ctx * 8 / e.tokens * ctx * fill
+    if chars is None:
+        probe = engine.complete(text(6000, offset), ctx, n=1)
+        chars = 6000 / probe * ctx * fill
+    for _ in range(8):
+        try:
+            return engine.complete(text(chars, offset), ctx)
+        except TooLong as e:
+            chars *= ctx * fill / e.tokens if e.tokens else 0.95
+    raise RuntimeError("could not fit the prompt to the context")
 
 
 def ollama_prompt_cache():
@@ -155,8 +269,9 @@ class Ollama:
 
 
 class LMStudio:
-    def __init__(self, key):
+    def __init__(self, key, parallel=None):
         self.key = key
+        self.parallel = [] if parallel is None else ["--parallel", str(parallel)]
         self.loaded = None
 
     def resident_cache(self):
@@ -165,14 +280,25 @@ class LMStudio:
 
     def load(self, ctx):
         subprocess.run(LMS + ["unload", "--all"], env=CLEAN_ENV, capture_output=True)
-        out = subprocess.run(LMS + ["load", "-c", str(ctx), "--gpu", "max", "--parallel", "1", "--identifier",
+        out = subprocess.run(LMS + ["load", "-c", str(ctx), "--gpu", "max", *self.parallel, "--identifier",
                                     "rastest", "-y", self.key], env=CLEAN_ENV, capture_output=True, text=True)
         if out.returncode != 0:
             raise RuntimeError(out.stderr[-500:] + out.stdout[-500:])
         self.loaded = ctx
 
+    def settings(self):
+        """llama-server flags LM Studio chose for a GGUF load (none for MLX). Harness-only: RAS never reads arguments."""
+        ps = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True).stdout
+        for line in ps.splitlines():
+            if "/llama-server " in line and "--model" in line:
+                flags = line.split()
+                keep = ("--ctx-size", "--batch-size", "--ubatch-size", "--cache-type-k", "--cache-type-v", "--flash-attn",
+                        "--ctx-checkpoints", "--cache-ram", "--load-mode", "--parallel")
+                return {f: flags[i + 1] for i, f in enumerate(flags[:-1]) if f in keep}
+        return None
+
     def estimate(self, ctx):
-        out = subprocess.run(LMS + ["load", "--estimate-only", "-c", str(ctx), "--gpu", "max", "--parallel", "1",
+        out = subprocess.run(LMS + ["load", "--estimate-only", "-c", str(ctx), "--gpu", "max", *self.parallel,
                                     "-y", self.key], env=CLEAN_ENV, capture_output=True, text=True).stdout
         for line in out.splitlines():
             if line.startswith("Estimated Total Memory:"):
@@ -188,53 +314,67 @@ class LMStudio:
         subprocess.run(LMS + ["unload", "--all"], env=CLEAN_ENV, capture_output=True)
 
 
-def run(meter, engine, match, ctx, fill=0.92, kv="f16", settle=4):
+def gate(pred, cap, edge):
+    """Why a test must not run, or None. Ordinary tests need the load-time high estimate below
+    the demand at which RAS forecasts memory pressure; edge tests only need the low estimate
+    within the machine limit, since they exist to watch compression and swap begin."""
+    if edge:
+        need, limit = pred["need"]["low"], cap["machine"]
+    else:
+        need, limit = pred["need"]["high"], cap["onsets"]["warning_at"] or float("inf")
+    if need > limit:
+        return f"RAS: {'low' if edge else 'high'} {need / GIB:.2f} GiB exceeds {limit / GIB:.2f}"
+    return None
+
+
+# Fraction of the context each test fills: as full as the runtime accepts while leaving
+# room for the 16 generated tokens. Runtimes reject longer prompts, so fill_context shrinks
+# by the server's own token count.
+FILL = 0.98
+
+
+def run(meter, engine, match, ctx, fill=FILL, kv="f16", settle=4, edge=False, swap_limit=1 << 30):
     """One test: baseline → load + fill → loaded steady state → unload → recovery."""
     pred, cap = prediction(match, ctx, kv)
     result = dict(model=pred["name"], ctx=ctx, kv=kv, predicted_low=pred["need"]["low"],
                   predicted_high=pred["need"]["high"], predicted_kv=pred["need"]["kv"], verdict=pred["verdict"],
-                  headroom=cap["headroom"], tight=cap["tight"])
-    # One test cannot accumulate prompt-cache growth, so gate on the load-time
-    # high estimate against what RAS says is obtainable without swap.
-    if pred["need"]["high"] > cap["tight"]:
-        result["skipped"] = f"RAS: high {pred['need']['high'] / GIB:.2f} GiB exceeds {cap['tight'] / GIB:.2f}"
+                  forecast=pred["forecast"], predicted_onsets=cap["onsets"])
+    result["skipped"] = gate(pred, cap, edge)
+    if result["skipped"]:
         return result
+    del result["skipped"]
     base = wait_quiet(meter, settle)
     if any(s["pressure"] != "normal" for s in base):
         result["skipped"] = "pressure not normal before load"
         return result
     t_load = time.time()
-    swap0 = median(base, "swap")
-    stop = threading.Event()
-
-    def watchdog():
-        # Abort if the test pushes the Mac into pressure or swap.
-        while not stop.wait(0.5):
-            s = meter.samples[-1]
-            if s["pressure"] != "normal" or s["swap"] - swap0 > 512 << 20:
-                result["aborted"] = f"pressure {s['pressure']}, swap +{(s['swap'] - swap0) >> 20} MiB"
-                engine.unload()
-                return
-
-    threading.Thread(target=watchdog, daemon=True).start()
+    guard = Guard(meter, engine, edge, swap_limit)
     if isinstance(engine, LMStudio):
         result["lmstudio_estimate"] = engine.estimate(ctx)
         engine.load(ctx)
-    # Calibrate characters per token on a short prompt, then fill the context.
-    probe_chars = 6000
-    probe_tokens = engine.complete(text(probe_chars), ctx, n=1)
-    chars = probe_chars / probe_tokens * ctx * fill
+        result["settings"] = engine.settings()
     t_fill = time.time()
-    result["prompt_tokens"] = engine.complete(text(chars), ctx)
+    try:
+        result["prompt_tokens"] = fill_context(engine, ctx, fill)
+    except (RuntimeError, OSError) as e:
+        if not guard.tripped:
+            raise
+        result["prompt_tokens"] = f"stopped: {e}"[:200]
     t_done = time.time()
     result["fill_s"] = round(t_done - t_fill, 1)
     loaded = wait_quiet(meter, settle)
     during = meter.window(t_load, time.time())
-    stop.set()
+    guard.stop()
+    if guard.tripped:
+        result["aborted"] = guard.tripped
     engine.unload()
     time.sleep(3)
     after = wait_quiet(meter, settle)
     base_in_use = (median(base, "in_use") + median(after, "in_use")) / 2
+    os.makedirs(RUNS, exist_ok=True)
+    result["samples"] = os.path.join(RUNS, f"{int(t_load)}-{pred['name'][:40]}-{ctx}.jsonl")
+    meter.dump(result["samples"], base[0]["t"], time.time(), base_in_use)
+    result["onsets"] = onsets(during, base)
     cache = engine.resident_cache()
     if isinstance(engine, Ollama):
         result["llama_cpp_mib"] = ollama_buffers()
@@ -261,30 +401,57 @@ def run(meter, engine, match, ctx, fill=0.92, kv="f16", settle=4):
     return result
 
 
-def run_growth(meter, engine, match, ctx, conversations=4, fill=0.9, settle=4):
-    """Several unrelated full-context prompts in a row: does memory keep growing after the first?"""
-    pred, _ = prediction(match, ctx)
+def run_growth(meter, engine, match, ctx, steps=4, fill=FILL, settle=4, kv="f16", turns=False, edge=False,
+               swap_limit=1 << 30):
+    """Does memory keep growing after the first prompt?
+
+    turns=False: `steps` unrelated full-context prompts in a row (new conversations).
+    turns=True: one conversation whose prompt grows by ctx × fill / steps tokens per turn,
+    keeping its prefix, the way a chat resends its history."""
+    pred, cap = prediction(match, ctx, kv)
+    out = dict(model=pred["name"], ctx=ctx, mode="turns" if turns else "conversations",
+               predicted_high=pred["need"]["high"], predicted_sustained=pred["need"]["sustained"],
+               forecast=pred["forecast"], predicted_onsets=cap["onsets"])
+    why = gate(pred, cap, edge)
+    if why:
+        return dict(out, skipped=why)
     base = wait_quiet(meter, settle)
     b0 = median(base, "in_use")
+    t_start = time.time()
+    guard = Guard(meter, engine, edge, swap_limit)
     if isinstance(engine, LMStudio):
         engine.load(ctx)
-    probe = engine.complete(text(6000), ctx, n=1)
-    chars = 6000 / probe * ctx * fill
-    steps = []
-    for i in range(conversations):
+        out["settings"] = engine.settings()
+    rows = []
+    for i in range(steps):
         t0 = time.time()
-        tokens = engine.complete(text(chars, offset=(i + 1) * 7919), ctx)
+        try:
+            if turns:
+                tokens = fill_context(engine, ctx, fill * (i + 1) / steps, offset=7919)
+            else:
+                tokens = fill_context(engine, ctx, fill, offset=(i + 1) * 7919)
+        except (RuntimeError, OSError) as e:
+            if not guard.tripped:
+                raise
+            tokens = f"stopped: {e}"[:200]
         loaded = wait_quiet(meter, settle)
         peak = max(s["in_use"] for s in meter.window(t0, time.time()))
-        steps.append(dict(tokens=tokens, in_use=median(loaded, "in_use") - b0, peak=peak - b0,
-                          swap=loaded[-1]["swap"], pressure=loaded[-1]["pressure"]))
-        if loaded[-1]["pressure"] != "normal":
+        rows.append(dict(tokens=tokens, in_use=median(loaded, "in_use") - b0, peak=peak - b0,
+                         compressor=loaded[-1]["compressor"], pressure_input=loaded[-1]["pressure_input"],
+                         swap=loaded[-1]["swap"], pressure=loaded[-1]["pressure"]))
+        if guard.tripped or (not edge and loaded[-1]["pressure"] != "normal"):
             break
+    guard.stop()
+    during = meter.window(t_start, time.time())
     engine.unload()
     time.sleep(3)
     after = wait_quiet(meter, settle)
-    return dict(model=pred["name"], ctx=ctx, predicted_high=pred["need"]["high"], steps=steps,
-                drift=median(after, "in_use") - b0, mapped_cache=engine.resident_cache())
+    base_in_use = (b0 + median(after, "in_use")) / 2
+    os.makedirs(RUNS, exist_ok=True)
+    path = os.path.join(RUNS, f"{int(t_start)}-{pred['name'][:40]}-{ctx}-{out['mode']}.jsonl")
+    meter.dump(path, base[0]["t"], time.time(), base_in_use)
+    return dict(out, steps=rows, aborted=guard.tripped, drift=median(after, "in_use") - b0,
+                onsets=onsets(during, base), samples=path, mapped_cache=engine.resident_cache())
 
 
 def main():
@@ -294,18 +461,27 @@ def main():
     p.add_argument("contexts", type=int, nargs="+")
     p.add_argument("--ras-name", help="prefix of the model's name in `ras llm` (default: model)")
     p.add_argument("--conversations", type=int, help="growth test: unrelated full prompts in a row")
+    p.add_argument("--turns", type=int, help="growth test: one conversation growing over this many turns")
+    p.add_argument("--kv", default="f16", help="KV type RAS predicts with; for Ollama, start the server with the "
+                                               "matching OLLAMA_KV_CACHE_TYPE (and OLLAMA_FLASH_ATTENTION=1)")
+    p.add_argument("--parallel", type=int, help="LM Studio slots (default: LM Studio's own default)")
+    p.add_argument("--edge", action="store_true", help="observe compression, warning pressure and swap onset: "
+                                                       "stop only at critical pressure or --swap-limit")
+    p.add_argument("--swap-limit", type=float, default=1.0, help="edge tests: GiB of new swap that stops the test")
     a = p.parse_args()
     name = a.ras_name or a.model
     match = lambda m: m["name"].startswith(name)
-    engine = Ollama(a.model) if a.engine == "ollama" else LMStudio(a.model)
+    engine = Ollama(a.model) if a.engine == "ollama" else LMStudio(a.model, a.parallel)
     meter = Meter()
     time.sleep(3)
+    limits = dict(edge=a.edge, swap_limit=int(a.swap_limit * GIB))
     try:
         for ctx in a.contexts:
-            if a.conversations:
-                print(json.dumps(run_growth(meter, engine, match, ctx, a.conversations)), flush=True)
+            if a.conversations or a.turns:
+                print(json.dumps(run_growth(meter, engine, match, ctx, a.turns or a.conversations, kv=a.kv,
+                                            turns=bool(a.turns), **limits)), flush=True)
             else:
-                r = run(meter, engine, match, ctx)
+                r = run(meter, engine, match, ctx, kv=a.kv, **limits)
                 print(fmt(r), flush=True)
                 print(json.dumps({k: v for k, v in r.items() if k != "runner"}), flush=True)
     finally:

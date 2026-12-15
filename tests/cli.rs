@@ -94,8 +94,10 @@ fn llm_reports_explicit_model_files_without_discovery() {
     assert_eq!(model["weights"], gguf.len() as u64);
     assert_eq!(model["need"]["kv"], 1u64 << 30);
     assert_eq!(model["max_context_best"].as_u64().map(|n| n % 256), Some(0));
-    assert!(report["capacity"]["headroom"].is_u64());
+    assert!(report["capacity"]["machine"].is_u64());
+    assert!(report["capacity"]["onsets"]["level"].is_string());
     assert!(model["verdict"].is_string());
+    assert!(model["forecast"]["level"].is_string());
 }
 
 #[test]

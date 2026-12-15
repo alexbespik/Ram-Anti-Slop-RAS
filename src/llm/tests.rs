@@ -115,8 +115,7 @@ fn kv_cache_matches_llama_cpp_logged_sizes() {
 
 #[test]
 fn per_layer_heads_and_sliding_windows_follow_gguf_metadata() {
-    // Gemma 4 12B layout. Ollama 0.31 (-ub 1024) logged 2048 SWA cells: 64 MiB
-    // global + 640 MiB SWA at n_ctx 4096 (older runs at -ub 512: 480 MiB).
+    // Gemma 4 12B layout, against llama-server's logged KV buffers.
     let heads: Vec<u32> = (0..48).map(|i| if i % 6 == 5 { 1 } else { 8 }).collect();
     let pattern: Vec<bool> = (0..48).map(|i| i % 6 != 5).collect();
     let m = model(&gguf(&[
@@ -135,11 +134,30 @@ fn per_layer_heads_and_sliding_windows_follow_gguf_metadata() {
             V::Bools(&pattern),
         ),
     ]));
-    assert_eq!(m.kv_bytes(4096, KvType::F16), Some(704 * MIB));
     assert!(m.notes.is_empty());
-    // Sliding layers stop growing past window + micro-batch.
+    // LM Studio defaults (4 slots, -ub 512) at 32768: 512 MiB global + 1440 MiB
+    // SWA (4608 cells). Sliding layers stop growing past window × slots + ubatch.
+    assert_eq!(m.kv_bytes(32768, KvType::F16), Some((512 + 1440) * MIB));
     let long = m.kv_bytes(65536, KvType::F16).unwrap() - m.kv_bytes(32768, KvType::F16).unwrap();
     assert_eq!(long, 8 * 2 * 512 * 32768 * 2);
+    // One slot, -ub 512 at 8192: 128 + 480 MiB (1536 SWA cells).
+    let one = Model { slots: 1, ..m };
+    assert_eq!(one.kv_bytes(8192, KvType::F16), Some((128 + 480) * MIB));
+    // Ollama 0.31 (1 slot, -ub 1024) at 4096: 64 + 640 MiB (2048 cells).
+    let ollama = Model {
+        ubatch: 1024,
+        ..one
+    };
+    assert_eq!(ollama.kv_bytes(4096, KvType::F16), Some(704 * MIB));
+    // A context checkpoint copies one slot's window: logged 320.013 MiB.
+    assert_eq!(ollama.checkpoint_bytes(8192, KvType::F16), 320 * MIB);
+    let need = ollama.need(8192, KvType::F16, None);
+    assert_eq!(
+        need.growth,
+        LLAMA_SERVER_PROMPT_CACHE + 30 * 320 * MIB,
+        "prompt cache plus 30 more checkpoints"
+    );
+    assert_eq!(need.host, need.growth);
 }
 
 #[test]
@@ -150,8 +168,8 @@ fn unmodeled_attention_is_unavailable_not_zero() {
         ("deepseek2.attention.kv_lora_rank", V::U32(512)),
     ]));
     assert_eq!(m.kv_bytes(4096, KvType::F16), None);
-    assert_eq!(m.need(4096, KvType::F16).kv, None);
-    assert_eq!(m.max_context(u64::MAX, KvType::F16), None);
+    assert_eq!(m.need(4096, KvType::F16, None).kv, None);
+    assert_eq!(m.max_context(KvType::F16, None, |_| true), None);
     let swa = model(&gguf(&[
         ("general.architecture", V::Str("gpt-oss")),
         ("gpt-oss.block_count", V::U32(2)),
@@ -220,12 +238,15 @@ fn mlx_configs_count_only_attention_layers() {
     // gpt-oss: alternating sliding (128) and full layers, 8 KV heads × 64.
     let oss = write(
         "oss",
-        r#"{"architectures":["GptOssForCausalLM"],"num_hidden_layers":4,"num_attention_heads":64,
+        r#"{"architectures":["GptOssForCausalLM"],"model_type":"gpt_oss","num_hidden_layers":4,"num_attention_heads":64,
         "num_key_value_heads":8,"head_dim":64,"sliding_window":128,"vocab_size":1000,"max_position_embeddings":131072,
         "layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"],
         "quantization":{"group_size":32,"bits":4,"mode":"mxfp4"}}"#,
     );
     let m = from_config(&oss, "oss".into(), "lmstudio").unwrap();
+    // LM Studio's own rule: gpt-oss with 64-wide heads runs fused prefill attention.
+    assert!(m.fused_attention);
+    assert_eq!(m.mlx_path, Some(MlxPath::Batched));
     assert_eq!(
         (m.format, m.quant.as_deref(), m.weights),
         (Format::Mlx, Some("mxfp4"), 1000)
@@ -245,6 +266,29 @@ fn mlx_configs_count_only_attention_layers() {
     let m = from_config(&lfm, "lfm".into(), "path").unwrap();
     assert_eq!(m.kv_bytes(256, KvType::F16), Some(2 * 2 * 64 * 256 * 2));
     assert_eq!(m.notes, ["recurrent/convolution state not counted"]);
+    // Hybrid models generate sequentially in LM Studio; pure attention batches.
+    let lms = from_config(&lfm, "lfm".into(), "lmstudio").unwrap();
+    assert_eq!(lms.mlx_path, Some(MlxPath::Sequential));
+    let kv = lms.kv_bytes(8192, KvType::F16).unwrap();
+    let need = lms.need(8192, KvType::F16, None);
+    assert_eq!(need.growth, 8 * kv, "up to 10 snapshots, 2 already in high");
+    assert_eq!(need.host, 0, "MLX buffers are wired Metal memory");
+    let qwen = write(
+        "qwen",
+        r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","num_hidden_layers":36,
+        "num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"hidden_size":4096,"vocab_size":151936}"#,
+    );
+    let q = from_config(&qwen, "q".into(), "lmstudio").unwrap();
+    assert_eq!(q.mlx_path, Some(MlxPath::Batched));
+    // DeepSeek-R1-Qwen3 8B at 8k: 8k prefill scores (32 heads × 8 B × 2048 × 8192 = 4 GiB).
+    let n = q.need(8192, KvType::F16, None);
+    assert_eq!(n.high - n.low, 2410 * MIB - GIB / 10 + 4 * GIB);
+    // At 32k LM Studio shrinks its prefill chunks to stay under the working set − 3 GiB.
+    let ws = 17 * GIB;
+    assert_eq!(
+        q.need(32768, KvType::F16, Some(ws)).high,
+        ws - 3 * GIB + 2410 * MIB
+    );
     let bert = write(
         "bert",
         r#"{"architectures":["BertModel"],"num_hidden_layers":6}"#,
@@ -290,7 +334,7 @@ fn ollama_digests_cannot_escape_the_blob_store() {
         (llama("llama", 32, 8).len() + draft.len()) as u64
     );
     assert_eq!(m.kv_bytes(8192, KvType::F16), Some(34 * 32 * MIB));
-    let need = m.need(8192, KvType::F16);
+    let need = m.need(8192, KvType::F16, None);
     assert_eq!(
         (need.growth, need.sustained),
         (
@@ -298,6 +342,25 @@ fn ollama_digests_cannot_escape_the_blob_store() {
             need.high + LLAMA_SERVER_PROMPT_CACHE
         )
     );
+}
+
+/// A Mac with plenty of free memory: `free` GiB free, nothing else reclaimable.
+fn capacity(free: u64, machine: u64, gpu: Option<u64>) -> Capacity {
+    let pressure = Pressure {
+        free: free * GIB,
+        purgeable: 0,
+        file_cache: 0,
+        pressure_input: free * GIB + 4 * GIB,
+        compressor: 0,
+        idle: 0,
+        ratio: 1.0,
+    };
+    Capacity {
+        pressure,
+        machine,
+        gpu,
+        onsets: pressure.forecast(64 * GIB, 0),
+    }
 }
 
 #[test]
@@ -308,56 +371,66 @@ fn prompt_cache_growth_decides_the_verdict() {
         low: 5 * GIB,
         high: 6 * GIB,
         growth: 8 * GIB,
+        host: 8 * GIB,
         sustained: 14 * GIB,
     };
-    let c = Capacity {
-        headroom: 10 * GIB,
-        tight: 12 * GIB,
-        machine: 18 * GIB,
-        gpu: Some(17 * GIB),
-    };
-    // Loading alone fits the headroom; a day of conversations would not.
+    let c = capacity(10, 18 * GIB, Some(17 * GIB));
+    // Loading alone fits in free memory; a day of conversations would swap.
     assert_eq!(need.verdict(&c), Verdict::CloseApps);
+    assert!(c.forecast(&need).swap > 0);
+    let short = Need {
+        growth: 0,
+        host: 0,
+        sustained: 6 * GIB,
+        ..need
+    };
+    assert_eq!(short.verdict(&c), Verdict::Fits);
+    // Growth beyond what the Mac holds even with apps closed.
     assert_eq!(
         Need {
-            growth: 0,
-            sustained: 6 * GIB,
+            growth: 20 * GIB,
+            host: 20 * GIB,
+            sustained: 26 * GIB,
             ..need
         }
         .verdict(&c),
-        Verdict::Fits
+        Verdict::Outgrows
     );
 }
 
 #[test]
 fn verdicts_degrade_in_order_and_context_search_is_exact() {
     let m = model(&llama("llama", 32, 8));
-    let need = m.need(8192, KvType::F16);
-    let cap = |headroom, tight, machine, gpu| Capacity {
-        headroom,
-        tight,
-        machine,
-        gpu,
+    let need = Need {
+        growth: 0,
+        host: 0,
+        sustained: m.need(8192, KvType::F16, None).high,
+        ..m.need(8192, KvType::F16, None)
     };
     let h = need.high;
-    assert_eq!(need.verdict(&cap(h, h, h, Some(h))), Verdict::Fits);
-    assert_eq!(need.verdict(&cap(h - 1, h, h, None)), Verdict::Tight);
-    assert_eq!(need.verdict(&cap(0, 0, h, Some(h))), Verdict::CloseApps);
+    let roomy = h.div_ceil(GIB) + 1;
+    assert_eq!(need.verdict(&capacity(roomy, h, Some(h))), Verdict::Fits);
+    assert_eq!(need.verdict(&capacity(0, h, Some(h))), Verdict::CloseApps);
     assert_eq!(
-        need.verdict(&cap(0, 0, h, Some(need.low - 1))),
+        need.verdict(&capacity(0, h, Some(need.low - 1))),
         Verdict::OverGpu
     );
     assert_eq!(
-        need.verdict(&cap(0, 0, need.low - 1, None)),
+        need.verdict(&capacity(0, need.low - 1, None)),
         Verdict::TooBig
     );
-    let limit = m.need(10000, KvType::F16).high;
-    let best = m.max_context(limit, KvType::F16).unwrap();
+    let limit = m.need(10000, KvType::F16, None).high;
+    let best = m
+        .max_context(KvType::F16, None, |n| n.high <= limit)
+        .unwrap();
     // 10000 pads to 10240 cells, the largest multiple of 256 within the limit.
     assert_eq!(best, 10240);
-    assert!(m.need(best + 256, KvType::F16).high > limit);
-    assert_eq!(m.max_context(u64::MAX, KvType::F16), Some(131072));
-    assert_eq!(m.max_context(m.weights, KvType::F16), None);
+    assert!(m.need(best + 256, KvType::F16, None).high > limit);
+    assert_eq!(m.max_context(KvType::F16, None, |_| true), Some(131072));
+    assert_eq!(
+        m.max_context(KvType::F16, None, |n| n.high <= m.weights),
+        None
+    );
 }
 
 #[test]

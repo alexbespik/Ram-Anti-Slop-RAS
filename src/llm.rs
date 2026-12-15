@@ -2,7 +2,7 @@
 //! sizes only: never loads, downloads, runs or contacts a model server.
 mod gguf;
 
-use crate::{Budget, GIB, Memory};
+use crate::{Budget, Forecast, GIB, Level, Memory, Pressure};
 use serde::Serialize;
 use serde_json::Value as Json;
 use std::{
@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const GUIDE: &str = "llm: weights = model file bytes (GGUF tensor data incl. header; MLX/safetensors shard sizes; vision projectors added when found beside a GGUF or in an Ollama manifest). KV cache = Σ over attention layers of kv_heads × (key_len + value_len) × cells × element bytes, from GGUF metadata or config.json. Cells = context padded to 256; sliding-window layers hold min(context, window), plus a 1024-token micro-batch for GGUF (Ollama's -ub 1024; llama.cpp's default 512 is smaller). Recurrent or convolution layers hold no KV; their small state is not counted. MLA (latent attention) KV is not modeled: shown unavailable. Element bytes: f16 2, q8_0 34/32, q4_0 18/32. Overhead is a range fitted to filled-context load tests: low 0.10 GiB; high for GGUF 0.35 GiB + vocab × 2 KiB + 8 KiB per context token (llama.cpp compute buffers grew 4–9 KiB/token), for MLX 0.7 GiB + vocab × 8 KiB (f32 logits of a 2048-token prefill chunk) + the KV size again (LM Studio's MLX engine held ~2× KV once filled). A GGUF vision projector adds 360 MiB of encoder compute. Ollama models add their manifest's draft (speculative) model with its KV and compute (vocab × 1 KiB + 4 KiB per context token), and growth up to 8 GiB: llama-server keeps the previous conversation's state in a RAM prompt cache whenever a new one starts (default --cache-ram 8192 MiB). sustained = high + growth. fit compares sustained with headroom (available − reserve: fits now), then available + estimated compression with no reserve (tight: expect pressure), then the low end with the machine limit (physical − wired − reserve: close apps), all capped by Metal's recommended working set for full GPU offload (over GPU). Running models are already counted as in use. Process matches use names only.";
+pub const GUIDE: &str = "llm: weights = model file bytes (GGUF tensor data incl. header; MLX/safetensors shard sizes; vision projectors added when found beside a GGUF or in an Ollama manifest). KV cache = Σ over attention layers of kv_heads × (key_len + value_len) × cells × element bytes, from GGUF metadata or config.json. Cells = context padded to 256 (one unified cache shared by llama-server's slots); sliding-window layers hold min(context, window × slots + micro-batch) in llama-server (LM Studio and plain llama-server: 4 slots, -ub 512; Ollama: 1 slot, -ub 1024) and min(context, window) in MLX. Recurrent or convolution layers hold no KV; their small state is not counted. MLA (latent attention) KV is not modeled: shown unavailable. Element bytes: f16 2, q8_0 34/32, q4_0 18/32. low = weights + KV + 0.1 GiB. high, fitted to filled-context load tests: GGUF (llama-server) adds 0.35 GiB + vocab × 2 KiB + 8 KiB per context token of compute, 360 MiB for a vision projector, an Ollama draft model's KV and compute, and two context checkpoints (copies of one slot's sliding-window cache, window cells); LM Studio's batched MLX engine (vision models and pure-attention models) adds 2.41 GiB plus the prefill attention scores, query heads × 8 B × 2048-token chunk × context, capped where LM Studio shrinks its chunks (Metal working set − 3 GiB + 2.41 GiB), 1/4 B instead of 8 B for gpt-oss (fused attention); sequential MLX (hybrid models, other MLX servers) adds the KV again (a deep-copied snapshot), 1.1 GiB and vocab × 8 KiB. +grow = what later turns and conversations add: llama-server's RAM prompt cache (--cache-ram 8 GiB) plus up to 30 more checkpoints, in host memory; batched MLX 2 × KV; sequential MLX up to 8 more KV snapshots. sustained = high + grow. If loaded forecasts macOS's response to sustained from XNU's compressor thresholds (see mem): fits now (free memory and file cache), compresses (idle apps, normal pressure), pressure (warning), close apps (would swap; shown as swaps N GiB), outgrows (loads, but growth exceeds this Mac with apps closed: physical − wired − reserve), over GPU (beyond Metal's recommended working set), too big. ctx now keeps pressure normal without swap; best fits with apps closed. Running models are already counted as in use. Process matches use names only.";
 
 /// Element storage per 32 values, in bytes.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
@@ -46,7 +46,7 @@ impl KvType {
     }
 }
 
-/// One attention layer's cache shape. `window` = cells kept by a sliding layer.
+/// One attention layer's cache shape. `window` = the sliding layer's attention window.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Layer {
     pub kv_heads: u64,
@@ -63,6 +63,20 @@ pub enum Format {
     Safetensors,
 }
 
+/// How LM Studio's MLX engine (mlx-engine with mlx-lm/mlx-vlm) runs a model at
+/// its default 4 concurrent predictions.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MlxPath {
+    /// Continuous batching (vision models, and text models whose caches are all
+    /// plain KV): prefill chunks of up to 2048 tokens with batch masks; prompt
+    /// caches on disk.
+    Batched,
+    /// Sequential generation (hybrid recurrent/convolution models): a RAM history
+    /// of up to 10 deep-copied prompt caches.
+    Sequential,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Model {
     pub name: String,
@@ -77,17 +91,56 @@ pub struct Model {
     pub layers: Result<Vec<Layer>, &'static str>,
     pub notes: Vec<&'static str>,
     /// Host memory the runtime may add as conversations change (saved prompt
-    /// states), up to this cap. Known for Ollama's llama-server only.
+    /// states), up to this cap: llama-server's `--cache-ram` (Ollama, LM Studio's
+    /// GGUF engine). Not known for other runtimes.
     pub prompt_cache: Option<u64>,
     /// Extra runtime buffers outside the main model's compute graph: a draft
     /// model's compute (bytes, bytes per context token) and vision encoders.
     #[serde(skip)]
     pub extra_overhead: (u64, u64),
+    /// llama-server micro-batch (`-ub`): sliding-window caches keep window × slots + ubatch cells.
+    pub ubatch: u64,
+    /// llama-server parallel slots sharing one unified KV cache (`-np`).
+    pub slots: u64,
+    /// Query attention heads (MLX configs).
+    pub query_heads: Option<u64>,
+    /// MLX engine path; None outside MLX.
+    pub mlx_path: Option<MlxPath>,
+    /// Prefill attention runs in a fused kernel without materialising scores
+    /// (LM Studio's own rule: gpt-oss with head_dim 64).
+    pub fused_attention: bool,
 }
 
-/// llama.cpp micro-batch that sliding-window caches add to their window.
-/// Ollama 0.31 runs llama-server with `-ub 1024`; the default 512 is smaller.
-const UBATCH: u64 = 1024;
+/// LM Studio's MLX engine: memory beyond weights and KV that its own context fit
+/// leaves to a 3 GiB reserve ("largest 2.41 GiB unexplained experimental peak");
+/// the edge tests measured 2.4 GiB for DeepSeek-R1-Qwen3 8B after an 8k prefill.
+const MLX_RESIDUAL: u64 = 2410 << 20;
+/// It sizes prefill chunks (2048, then 1024 or 512 tokens) so that its own memory
+/// stays under Metal's recommended working set minus this reserve.
+const MLX_RESERVE: u64 = 3 * GIB;
+const MLX_PREFILL: u64 = 2048;
+const MLX_MIN_PREFILL: u64 = 512;
+/// Prefill attention scores per query head, per chunk token and context token:
+/// f32 scores plus the softmax output (8 bytes). Fitted to the transients of 8k and
+/// 16k prefills (+3.4 and +6.0 GiB for 32 heads); LM Studio's own estimate uses 2 bytes.
+const SCORE_BYTES: u64 = 8;
+/// With fused attention a smaller context-dependent transient remains: 1/4 byte
+/// per head, chunk token and context token (gpt-oss-20b peaked 1.0 GiB higher at
+/// 32k than at 8k).
+const FUSED_SCORE_DIVISOR: u64 = 4;
+/// mlx-engine's sequential prompt-cache history holds up to 10 deep copies.
+const MLX_HISTORY: u64 = 10;
+
+/// llama-server defaults (llama.cpp b12973, LM Studio's engine 2.86): `-ub 512`,
+/// 4 slots with a unified KV cache. Ollama 0.31 runs `-ub 1024 -np 1`.
+const LLAMA_UBATCH: u64 = 512;
+const LLAMA_SLOTS: u64 = 4;
+const OLLAMA_UBATCH: u64 = 1024;
+/// `--ctx-checkpoints`: llama-server keeps up to 32 copies of a slot's sliding-window
+/// cache, two near the end of every prompt (n − 4 − ubatch and n − 4), and keeps
+/// them across the turns of a conversation (logged on the validation Mac).
+const CTX_CHECKPOINTS: u64 = 32;
+const CHECKPOINTS_PER_PROMPT: u64 = 2;
 /// llama-server's own worst-case estimate for Gemma 4's vision/audio projector
 /// compute was 359 MiB.
 const PROJECTOR_OVERHEAD: u64 = 360 << 20;
@@ -107,58 +160,119 @@ impl Model {
         let elements: u64 = layers
             .iter()
             .map(|l| {
-                let cells = l.window.map_or(context, |w| w.min(context));
+                let cells = l
+                    .window
+                    .map_or(context, |w| (w * self.slots + self.ubatch).min(context));
                 l.kv_heads * (l.key_len + l.value_len) * cells
             })
             .sum();
         Some((elements * kv.bytes_per_32()).div_ceil(32))
     }
 
-    /// Runtime overhead range beyond weights and KV.
-    /// GGUF (llama.cpp): f32 logits for a micro-batch, 2 KiB per vocabulary entry.
-    /// MLX: f32 logits for a 2048-token prefill chunk, 8 KiB per vocabulary entry,
-    /// plus 0.7 GiB; fitted to filled-context peaks in LM Studio (see VALIDATION.md).
-    pub fn overhead(&self) -> (u64, u64) {
-        let (base, per_token) = match self.format {
-            Format::Gguf => (35 * GIB / 100, 2048),
-            _ => (7 * GIB / 10, 8192),
-        };
-        let high = self
-            .vocab
-            .map_or(2 * GIB, |v| base + v.saturating_mul(per_token));
-        (GIB / 10, high)
+    /// One llama-server context checkpoint: a copy of one slot's sliding-window
+    /// cache (window cells per sliding layer). Zero without sliding layers or
+    /// outside llama.cpp. Gemma 4 12B: 320 MiB, matching the server log.
+    pub fn checkpoint_bytes(&self, context: u64, kv: KvType) -> u64 {
+        let Ok(layers) = &self.layers else { return 0 };
+        if self.format != Format::Gguf {
+            return 0;
+        }
+        let elements: u64 = layers
+            .iter()
+            .filter_map(|l| {
+                let w = l.window?.min(pad(context));
+                Some(l.kv_heads * (l.key_len + l.value_len) * w)
+            })
+            .sum();
+        (elements * kv.bytes_per_32()).div_ceil(32)
     }
 
-    pub fn need(&self, context: u64, kv: KvType) -> Need {
-        let (low, high) = self.overhead();
+    /// Prefill attention scores for one chunk against `context` cached tokens.
+    fn scores(&self, chunk: u64, context: u64) -> u64 {
+        let elements = self.query_heads.unwrap_or(32) * chunk * context;
+        if self.fused_attention {
+            elements / FUSED_SCORE_DIVISOR
+        } else {
+            elements * SCORE_BYTES
+        }
+    }
+
+    /// Memory right after loading and filling `context` tokens, and what later
+    /// conversations can add. `metal`: Metal's recommended working set, which
+    /// LM Studio's MLX engine sizes its prefill against.
+    pub fn need(&self, context: u64, kv: KvType, metal: Option<u64>) -> Need {
         let cache = self.kv_bytes(context, kv);
-        let base = self.weights + cache.unwrap_or(0);
-        let (fixed, per_token) = self.extra_overhead;
-        let growing = match self.format {
-            // llama.cpp compute buffers grew ~4–9 KiB per context token in its logs.
-            Format::Gguf => pad(context) * 8192,
-            // MLX in LM Studio held about twice the KV size once a context was filled
-            // (cache growth by reallocation; buffers retained). Measured, cause unproven.
-            _ => cache.unwrap_or(0),
+        let kv_size = cache.unwrap_or(0);
+        let base = self.weights + kv_size;
+        let ctx = pad(context);
+        let vocab = self.vocab.unwrap_or(1 << 18);
+        let (high, growth, host) = match (self.format, self.mlx_path) {
+            (Format::Gguf, _) => {
+                // f32 logits for a micro-batch (2 KiB per vocabulary entry), compute
+                // buffers growing 4–9 KiB per context token in llama.cpp's logs, a
+                // draft model's compute, and two sliding-window checkpoints.
+                let (fixed, per_token) = self.extra_overhead;
+                let checkpoint = self.checkpoint_bytes(context, kv);
+                let high = base
+                    + 35 * GIB / 100
+                    + vocab * 2048
+                    + ctx * (8192 + per_token)
+                    + fixed
+                    + CHECKPOINTS_PER_PROMPT * checkpoint;
+                // Later turns add checkpoints up to the per-slot limit; new
+                // conversations move old states into the RAM prompt cache. Both
+                // live in llama-server's own (host) memory.
+                let growth = self.prompt_cache.unwrap_or(0)
+                    + (CTX_CHECKPOINTS - CHECKPOINTS_PER_PROMPT) * checkpoint;
+                (high, growth, growth)
+            }
+            (_, Some(MlxPath::Batched)) => {
+                // Steady state plus the prefill transient, which LM Studio shrinks
+                // (smaller chunks) only once its own total would pass Metal's
+                // working set minus 3 GiB.
+                let steady = base + MLX_RESIDUAL;
+                let full = steady + self.scores(MLX_PREFILL, ctx);
+                let high = match metal {
+                    Some(ws) => full.min(
+                        (ws.saturating_sub(MLX_RESERVE) + MLX_RESIDUAL)
+                            .max(steady + self.scores(MLX_MIN_PREFILL, ctx)),
+                    ),
+                    None => full,
+                };
+                // Steady memory rose 1.7× KV over four 8k conversations.
+                (high, 2 * kv_size, 0)
+            }
+            _ => {
+                // Sequential mlx-engine: live KV plus a deep-copied snapshot of it,
+                // f32 logits of a 2048-token chunk, 1.1 GiB fitted (LFM2.5 at 16k
+                // and 32k). Each new conversation leaves another snapshot (+1.3 GiB
+                // per 8k conversation measured), up to 10.
+                let high = base + kv_size + 11 * GIB / 10 + vocab * 8192;
+                (high, (MLX_HISTORY - 2) * kv_size, 0)
+            }
         };
-        let high = base + high + fixed + growing + pad(context) * per_token;
-        let growth = self.prompt_cache.unwrap_or(0);
         Need {
             context,
             kv: cache,
-            low: base + low,
+            low: base + GIB / 10,
             high,
             growth,
+            host,
             sustained: high + growth,
         }
     }
 
-    /// Largest context (multiple of 256, at most the trained length) whose
-    /// high estimate fits `cap`. None: KV unknown or the weights alone exceed it.
-    pub fn max_context(&self, cap: u64, kv: KvType) -> Option<u64> {
+    /// Largest context (multiple of 256, at most the trained length) whose need
+    /// passes `fits`. None: KV unknown or not even 256 tokens fit.
+    pub fn max_context(
+        &self,
+        kv: KvType,
+        metal: Option<u64>,
+        fits: impl Fn(&Need) -> bool,
+    ) -> Option<u64> {
         let limit = self.context_length?.max(256);
         self.kv_bytes(256, kv)?;
-        let fits = |c| self.need(c, kv).sustained <= cap;
+        let fits = |c| fits(&self.need(c, kv, metal));
         if !fits(256) {
             return None;
         }
@@ -183,53 +297,63 @@ pub struct Need {
     pub high: u64,
     /// Further growth the runtime may accumulate over many conversations.
     pub growth: u64,
+    /// The part of `sustained` held in the runtime's own (anonymous, host) memory
+    /// rather than wired Metal buffers: llama-server's prompt cache and checkpoints.
+    pub host: u64,
     /// high + growth: what verdicts and max context use.
     pub sustained: u64,
 }
 
-/// Limits a full-GPU load is compared against, in bytes.
+/// What this Mac can give a full-GPU load right now, in bytes.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Capacity {
-    pub headroom: u64,
-    /// available + estimated compression, ignoring the reserve.
-    pub tight: u64,
+    /// VM state for forecasting cache eviction, compression, pressure and swap.
+    pub pressure: Pressure,
+    /// Physical − wired − reserve: the most a load can get with other apps closed.
     pub machine: u64,
     pub gpu: Option<u64>,
+    /// Forecast for wired demand alone: the onsets shown as capacity.
+    pub onsets: Forecast,
 }
 
 impl Capacity {
     pub fn new(memory: &Memory, budget: &Budget, metal: Option<u64>) -> Self {
+        let pressure = memory.pressure(budget);
         Self {
-            headroom: budget.headroom,
-            tight: budget.available + budget.compressible.unwrap_or(0),
+            pressure,
             machine: memory
                 .physical
                 .saturating_sub(memory.wired)
                 .saturating_sub(budget.reserve),
             gpu: metal,
+            onsets: pressure.forecast(memory.physical, 0),
         }
     }
 
-    fn cap(&self, n: u64) -> u64 {
-        self.gpu.map_or(n, |g| g.min(n))
-    }
-    pub fn now(&self) -> u64 {
-        self.cap(self.headroom)
-    }
     pub fn best(&self) -> u64 {
-        self.cap(self.machine)
+        self.gpu.map_or(self.machine, |g| g.min(self.machine))
+    }
+
+    /// What loading this need does to the Mac now, after later conversations.
+    pub fn forecast(&self, need: &Need) -> Forecast {
+        self.pressure
+            .forecast(need.sustained - need.host, need.host)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// High estimate fits the current headroom.
+    /// Served by free memory and file cache.
     Fits,
-    /// Only fits by using the reserve or compressing idle apps.
-    Tight,
-    /// Needs closing apps first.
+    /// Compresses idle app memory; pressure stays normal.
+    Compresses,
+    /// Pushes macOS into memory pressure (warning) without swapping.
+    Pressure,
+    /// Would swap now; fits once other apps close.
     CloseApps,
+    /// Loads (with apps closed), but what later conversations add would not fit.
+    Outgrows,
     /// Fits RAM but exceeds Metal's recommended working set.
     OverGpu,
     /// Exceeds what this Mac can hold even when idle.
@@ -237,11 +361,23 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    pub const ALL: [Self; 7] = [
+        Self::Fits,
+        Self::Compresses,
+        Self::Pressure,
+        Self::CloseApps,
+        Self::Outgrows,
+        Self::OverGpu,
+        Self::TooBig,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Fits => "fits now",
-            Self::Tight => "tight",
+            Self::Compresses => "compresses",
+            Self::Pressure => "pressure",
             Self::CloseApps => "close apps",
+            Self::Outgrows => "outgrows",
             Self::OverGpu => "over GPU",
             Self::TooBig => "too big",
         }
@@ -251,14 +387,19 @@ impl Verdict {
 impl Need {
     pub fn verdict(&self, c: &Capacity) -> Verdict {
         let gpu = c.gpu.unwrap_or(u64::MAX);
-        let low = self.low + self.growth;
-        if self.sustained <= c.now() {
-            Verdict::Fits
-        } else if self.sustained <= c.cap(c.tight) {
-            Verdict::Tight
-        } else if low <= c.best() {
+        if self.high <= gpu {
+            match c.forecast(self).level {
+                Level::CacheOnly => return Verdict::Fits,
+                Level::Compresses => return Verdict::Compresses,
+                Level::Warning => return Verdict::Pressure,
+                Level::Swaps => {}
+            }
+        }
+        if self.low + self.growth <= c.best() {
             Verdict::CloseApps
-        } else if low <= c.machine && self.low > gpu {
+        } else if self.low <= c.best() {
+            Verdict::Outgrows
+        } else if self.low <= c.machine && self.low > gpu {
             Verdict::OverGpu
         } else {
             Verdict::TooBig
@@ -271,20 +412,43 @@ impl Need {
 pub struct Assessment {
     pub need: Need,
     pub verdict: Verdict,
-    /// Largest context fitting the current headroom (and GPU guidance).
+    /// What loading it does now: cache eviction, compression, pressure, swap.
+    pub forecast: Forecast,
+    /// Largest context that keeps macOS at normal pressure without swap now
+    /// (cache eviction and compressing idle apps allowed).
     pub max_context_now: Option<u64>,
     /// Largest context fitting this Mac with other apps closed.
     pub max_context_best: Option<u64>,
 }
 
+impl Assessment {
+    /// The verdict, with the forecast swap when loading now would swap.
+    pub fn outcome(&self) -> String {
+        match self.verdict {
+            // Rounded up: any forecast swap shows as at least 0.1 GiB.
+            Verdict::CloseApps if self.forecast.swap > 0 => {
+                format!(
+                    "swaps {:.1}",
+                    (self.forecast.swap as f64 / GIB as f64 * 10.0).ceil() / 10.0
+                )
+            }
+            v => v.label().into(),
+        }
+    }
+}
+
 impl Model {
     pub fn assess(&self, c: &Capacity, context: u64, kv: KvType) -> Assessment {
-        let need = self.need(context, kv);
+        let need = self.need(context, kv, c.gpu);
+        let gpu = c.gpu.unwrap_or(u64::MAX);
         Assessment {
             need,
             verdict: need.verdict(c),
-            max_context_now: self.max_context(c.now(), kv),
-            max_context_best: self.max_context(c.best(), kv),
+            forecast: c.forecast(&need),
+            max_context_now: self.max_context(kv, c.gpu, |n| {
+                n.high <= gpu && c.forecast(n).level <= Level::Compresses
+            }),
+            max_context_best: self.max_context(kv, c.gpu, |n| n.sustained <= c.best()),
         }
     }
 }
@@ -395,7 +559,7 @@ fn gguf_model(
                 kv_heads,
                 key_len,
                 value_len,
-                window: sliding.then(|| window.unwrap_or(0) + UBATCH),
+                window: sliding.then(|| window.unwrap_or(0)),
             });
         }
         Ok(layers)
@@ -414,8 +578,14 @@ fn gguf_model(
         vocab,
         layers,
         notes,
-        prompt_cache: None,
+        // Every GGUF is assumed to run in llama-server, which keeps a RAM prompt cache.
+        prompt_cache: Some(LLAMA_SERVER_PROMPT_CACHE),
         extra_overhead: (if extra > 0 { PROJECTOR_OVERHEAD } else { 0 }, 0),
+        ubatch: LLAMA_UBATCH,
+        slots: LLAMA_SLOTS,
+        query_heads: None,
+        mlx_path: None,
+        fused_attention: false,
     })
 }
 
@@ -485,6 +655,7 @@ fn from_config(dir: &Path, name: String, source: &'static str) -> Result<Model, 
         return Err("no safetensors weights".into());
     }
     let mut notes = Vec::new();
+    let mut hybrid = false;
     let layers = (|| {
         if int("kv_lora_rank").is_some() {
             return Err("latent-attention (MLA) KV cache not modeled");
@@ -528,6 +699,7 @@ fn from_config(dir: &Path, name: String, source: &'static str) -> Result<Model, 
             .as_ref()
             .is_some_and(|t| t.iter().any(Option::is_none))
         {
+            hybrid = true;
             notes.push("recurrent/convolution state not counted");
         }
         let shared = int("num_kv_shared_layers").unwrap_or(0) as usize;
@@ -567,6 +739,11 @@ fn from_config(dir: &Path, name: String, source: &'static str) -> Result<Model, 
     } else {
         Format::Safetensors
     };
+    // LM Studio batches models whose caches can merge (plain and rotating KV) and
+    // every vision model; hybrid models and other MLX servers (mlx_lm.server keeps
+    // the same snapshot history) generate sequentially.
+    let batched = source == "lmstudio" && (root.get("vision_config").is_some() || !hybrid);
+    let model_type = get("model_type").and_then(Json::as_str).unwrap_or("");
     Ok(Model {
         name,
         source,
@@ -585,6 +762,15 @@ fn from_config(dir: &Path, name: String, source: &'static str) -> Result<Model, 
         notes,
         prompt_cache: None,
         extra_overhead: (0, 0),
+        ubatch: 0,
+        slots: 1,
+        query_heads: int("num_attention_heads"),
+        mlx_path: Some(if batched {
+            MlxPath::Batched
+        } else {
+            MlxPath::Sequential
+        }),
+        fused_attention: model_type.starts_with("gpt_oss") && int("head_dim") == Some(64),
     })
 }
 
@@ -810,6 +996,8 @@ fn ollama_model(root: &Path, manifests: &Path, manifest: &Path) -> Result<Model,
         _ => file_name(manifest),
     };
     let mut main = from_gguf(&model, name, "ollama", projector)?;
+    main.ubatch = OLLAMA_UBATCH;
+    main.slots = 1;
     // Ollama loads a manifest's draft (MTP assistant) model alongside, with its own KV.
     if let Some(path) = blob("application/vnd.ollama.image.draft") {
         let draft = gguf_model(&path, String::new(), "ollama", 0, true)?;
@@ -824,7 +1012,6 @@ fn ollama_model(root: &Path, manifests: &Path, manifest: &Path) -> Result<Model,
         }
         main.notes.push("includes Ollama's speculative draft model");
     }
-    main.prompt_cache = Some(LLAMA_SERVER_PROMPT_CACHE);
     Ok(main)
 }
 

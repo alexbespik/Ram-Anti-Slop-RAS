@@ -1,5 +1,82 @@
 # RAS release validation
 
+## 2026-12-14 (night): edge cases, compression and swap, LM Studio engines, out-of-sample models
+
+Same Mac (M5, 24 GiB, macOS 27.0.1). The user authorized loading models, filling contexts to the full length, and pushing the Mac into compression and swap to see when they start. Brave and ordinary apps were open for the first half and closed for the big-model runs. Swap left by earlier runs (1.5–4 GiB) stayed in use until apps touched those pages, so later runs started from a less clean state; that is noted where it matters.
+
+### Method changes ([`validation/llm_fit.py`](validation/llm_fit.py))
+
+- **Full contexts.** Prompts fill 98% of the context (the rest is the 16 generated tokens). A too-long prompt is shrunk by the server's own token count. For LM Studio's GGUF engine the first request is deliberately too long: llama-server rejects it with its exact length before processing, so no probe prompt leaves checkpoints behind.
+- **Growth over time.** `--conversations N` sends N unrelated full prompts; `--turns N` grows one conversation over N turns, as a chat resends its history.
+- **Edge mode** (`--edge`) watches compression, warning pressure and swap start instead of stopping at them. It unloads the model at critical pressure or 1 GiB of new swap, checked every 0.25 s. Every run saves its VM time series (ANC, compressor, file cache, free, wired, swap, compression rate) for threshold analysis.
+- **Runtime settings recorded.** LM Studio's llama-server flags are read from the process table (harness only; RAS never reads arguments). Its defaults: `--parallel 4 --kv-unified --ubatch-size 512 --ctx-checkpoints 32 --flash-attn on --load-mode mmap+mlock`, no `--cache-ram` (default 8 GiB). Buffer sizes came from running LM Studio's own `llama-server` binary directly with those flags and `--verbosity 4`.
+
+### When macOS compresses and swaps
+
+The XNU source ([vm_compressor.c](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor.c), [vm_compressor_xnu.h](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor_xnu.h), [vm_pageout.c](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_pageout.c)) gives fixed thresholds in terms of ANC (active + inactive + free) and C (compressor pages). The runs confirmed them:
+
+| Event | XNU rule (macOS, > 3 GiB RAM) | Observed |
+|---|---|---|
+| Pressure warning | ANC < C | Dolphin run: first warning sample ANC 5.77 < C 7.96; never before |
+| Swap | ANC < 0.4 × (ANC + C) | Dolphin run: swap-outs began at ANC 5.49 vs 5.46; the swapper then held ANC at 5.5 |
+| Compression may begin | file cache < `vm_page_filecache_min` = ANC × 10/27 | gpt-oss-20b load: compression burst at file cache 6.00 GiB vs 6.09; Dolphin run: cache was evicted further, to 2.3 GiB, before compressing |
+| Critical | compressor low on space, or ANC < 0.343 × (ANC + C) | DeepSeek 32k prefill: critical at ANC 1.37 GiB |
+
+Two findings shape the forecast:
+
+- **Fresh model memory does not compress.** When the Dolphin run ran out of cache, the kernel compressed 5.2 GiB of saved prompt states into 4.8 GiB (1.08 : 1) within a second. ANC fell from 10.5 to 5.8 GiB, past C, and warning and swap followed at once. Idle app memory compressed at about 2 : 1 earlier in the day.
+- **Wired and host memory push differently.** Model weights, KV and Metal buffers are wired and leave ANC one for one. llama-server's prompt cache and checkpoints are anonymous host memory: they stay inside ANC until compressed, so they reach the thresholds later. In the Dolphin run ANC stayed at 10.5 GiB while 4.4 GiB of prompt cache built up.
+
+RAS now forecasts these stages from the current state: free and purgeable pages, file cache (down to `vm_page_filecache_min`, then to a measured 2 GiB floor), idle memory compressed at the current ratio, then pressure and swap. A unit test replays the Dolphin run's starting state: the forecast puts compression at or before the observed 12.3 GiB of demand, and warning and swap within 12.0–13.0 GiB (observed 12.5).
+
+### What the loads showed, and what changed in RAS
+
+- **LM Studio's GGUF engine grows like Ollama's.** Same llama-server, same 8 GiB RAM prompt cache: +2.1 then +1.4 GiB over three 16k conversations of Dolphin 8B, until pressure reached warning and the Mac swapped 1.8 GiB. All GGUF models now carry the prompt cache as growth.
+- **Context checkpoints.** For sliding-window models (Gemma 4, gpt-oss) llama-server copies one slot's window cache twice near the end of every prompt: 320 MiB each for Gemma 4 12B, logged. They stay with the conversation's slot across turns, up to 32: 6 after three requests. Saved prompts keep theirs too (a 1,397-token prompt cached as 937 MiB). High now includes two; growth includes 30 more. This is why Gemma 4 12B now reads *outgrows*: a long chat can add 17 GiB.
+- **Slots and micro-batch.** LM Studio runs 4 slots on one unified cache: the sliding-window cache holds window × 4 + 512 cells (4,608 logged), not window + 1024 as with Ollama. KV estimates now match all three logged layouts (1536, 2048 and 4608 cells).
+- **LM Studio's MLX engine has two paths.** At its default 4 concurrent predictions, vision models and pure-attention models use continuous batching; hybrid models (LFM2) run sequentially. The earlier "2 × KV" rule came from `--parallel 1`, the sequential path. There mlx-engine deep-copies the cache as a prompt snapshot and keeps up to 10 with no byte limit: +1.7, +1.5, +1.4 GiB over 8k conversations of DeepSeek 8B. The batched path materialises prefill attention scores. DeepSeek 8B peaked 3.4 GiB above its steady state at 8k and 6.0 GiB at 16k. At 32k wired memory reached 19.6 GiB, critical pressure, before the guard unloaded it. LM Studio sizes its prefill chunks against Metal's working set minus 3 GiB, not against what other apps need.
+- **Loading MLX weights passes through the cache.** gpt-oss-20b's 11 GiB were read into anonymous memory and file cache before being wired, causing a one-second compression burst that was undone once loading finished.
+- **LM Studio refuses some loads itself.** gemma-4-26B (14.5 GiB of weights) at 4k with Brave closed: LM Studio's guardrail stopped the load ("insufficient system resources"). RAS: high 17.4 GiB, *close apps*, forecast swap 0.8 GiB.
+
+### Results (GiB, peak during fill and generation)
+
+The *predicted* column is the current formula. Rows marked *fitted* informed that formula; the others were measured before it changed or test a different engine.
+
+| Runtime · model · context (tokens) | Predicted low–high | Measured peak | |
+|---|---:|---:|---|
+| LM Studio GGUF · Dolphin 3 8B Q4_K_S · 8k (7,166) | 5.47–6.03 | 5.90 | ok |
+| same · 16k (15,221) | 6.47–7.09 | 6.77 | ok |
+| same · 32k (29,560) | 8.47–9.22 | 8.24 (Δwired 8.81) | ok |
+| LM Studio GGUF · gemma-4-12B Q4_K_M · 8k (7,720) | 8.67–10.46 | 10.56 incl. probe checkpoints 0.63 | ok |
+| same · 32k (32,005) | 9.04–11.02 | 11.89 incl. probe checkpoints 0.63 | 0.24 over; baseline drifted 0.47 |
+| LM Studio MLX batched · DeepSeek-R1-Qwen3 8B · 4k (3,879) | 4.95–9.21 | 7.08 | ok |
+| same · 8k, first of four conversations | 5.52–11.77 | 11.21 | ok, fitted |
+| same · 16k (15,933) | 6.64–16.89 | 13.82 | ok, 3.1 conservative |
+| same · 32k | 8.89–17.11 (cap) | 17.0 wired, critical; unloaded mid-fill | cap matched |
+| LM Studio MLX sequential · LFM2.5 1.2B · 16k (16,229) | 1.45–3.13 | 3.07 | ok, fitted |
+| same · 32k (32,712) | 1.63–3.51 | 3.35 | ok, fitted |
+| LM Studio MLX batched · gpt-oss-20b · 8k (7,907) | 11.54–14.04 | 13.32 | ok (old formula 13.79 also held) |
+| same · 32k (31,363) | 12.10–15.35 | 14.87 | ok, fitted (old formula 14.35 was 0.52 under) |
+
+### Linux-style used memory and other monitors
+
+`ras top`, `ras mem` and the menu now show **Used = total − Available**, Linux's `MemTotal − MemAvailable`. `ras top` and btop were captured in the same PTY seconds apart, Brave open, no model loaded:
+
+| | Used | Available | Cache | Free |
+|---|---:|---:|---:|---:|
+| RAS `top` | 7.92 | 16.08 | 6.38 | 9.54 |
+| btop 1.4.8 | 5.80 | 18.1 | 6.69 | 9.51 |
+
+btop counts inactive anonymous memory as available and leaves out the compressor (1.30 GiB). Those pages hold app data and must be compressed or swapped before reuse, so RAS counts them as used. Against Activity Monitor's documented formula (memory used = app memory + wired + compressed, from `vm_stat` read alongside): 6.84 GiB vs RAS 7.63 GiB. RAS adds the 0.83 GiB of pages no VM category claims (the signed residual), which are not reclaimable either. `memory_pressure` reported 81–82% free (its ANC share) at the same time. Activity Monitor's own window could not be read: it opened without a window on the visible desktop.
+
+### Not covered yet
+
+- Contexts above 32k for GGUF; KV quantization (q8_0/q4_0) and flash attention off.
+- gemma-4-26B could not be loaded under LM Studio's default guardrail.
+- Running models' measured footprint next to their estimate in `ras llm`.
+- A swap-free baseline for every run: earlier runs' swap was still in use.
+- Other Macs, other macOS builds; the 2 GiB cache floor is from this Mac only.
+
 ## 2026-12-14 (evening): real model loads with full contexts
 
 The earlier check compared estimates with llama.cpp's *logged* buffers. That misses memory a runtime takes later: the case where a model loaded fine and then grew until the Mac ran out. This round loaded real models, filled the context, and measured what the machine actually lost. The user authorized loading models and filling contexts for this test. Mac: M5, 24 GiB, macOS 27.0.1, about 14 GiB available before each test, ordinary apps left open.

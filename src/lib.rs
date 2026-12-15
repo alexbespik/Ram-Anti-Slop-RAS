@@ -16,7 +16,7 @@ pub mod sensors;
 pub mod silicon;
 
 pub use accounting::{Memory, Pages};
-pub use budget::Budget;
+pub use budget::{Budget, Forecast, Level, Pressure};
 pub use metrics::{Metric, Reading};
 #[cfg(target_os = "macos")]
 pub use native::Darwin;

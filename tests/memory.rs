@@ -1,4 +1,4 @@
-use ras::{Activity, Collector, Memory, Observation, Pages, Sampler};
+use ras::{Activity, Collector, GIB, Level, Memory, Observation, Pages, Pressure, Sampler};
 use std::time::Duration;
 
 fn pages() -> Pages {
@@ -34,6 +34,39 @@ fn backing_and_queue_views_are_not_additive() {
         // Inactive 24 holds 15 file and up to 10 purgeable pages: nothing idle to compress.
         assert_eq!(b.compressible, Some(0));
     }
+}
+
+/// VM state before the 2026-12-14 Dolphin 8B edge test (LM Studio, 16k context,
+/// six conversations): 7.3 GiB of wired model memory, then prompt-cache growth in
+/// host memory. Observed: no compression until 12.3 GiB of demand, warning and
+/// swap at 12.5 GiB, while the file cache fell from 12.7 to 2.1 GiB.
+#[test]
+fn forecast_matches_the_measured_onsets() {
+    let g = |x: f64| (x * GIB as f64) as u64;
+    let mac = Pressure {
+        free: g(0.82),
+        purgeable: g(0.15),
+        file_cache: g(12.73),
+        pressure_input: g(17.73),
+        compressor: g(2.91),
+        idle: g(2.04),
+        ratio: 2.0,
+    };
+    let f = mac.forecast(g(7.3), g(6.0));
+    assert_eq!(f.level, Level::Swaps);
+    let at = |x: Option<u64>| x.unwrap() as f64 / GIB as f64;
+    // The kernel may compress from vm_page_filecache_min on: an early bound.
+    assert!(at(f.compression_at) <= 12.3, "{f:?}");
+    for onset in [f.warning_at, f.swap_at] {
+        assert!((12.0..=13.0).contains(&at(onset)), "{f:?}");
+    }
+    // Model memory that is wired leaves ANC; the same amount as host memory does
+    // not, so it reaches the thresholds no earlier.
+    let wired = mac.forecast(g(12.0), 0);
+    let host = mac.forecast(0, g(12.0));
+    assert!(host.swap_at.unwrap_or(u64::MAX) >= wired.swap_at.unwrap_or(u64::MAX));
+    // Nothing happens for demand that free memory covers.
+    assert_eq!(mac.forecast(g(0.5), 0).level, Level::CacheOnly);
 }
 
 #[test]
