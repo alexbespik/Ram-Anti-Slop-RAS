@@ -15,13 +15,15 @@ The primary job is system monitoring, not model sizing. [SPEC.md](SPEC.md) is th
 
 Done on branch `btop-llm`: Available memory (free + file cache + purgeable) and Linux-style Used (total − Available), `ras llm` fit estimates, btop-style `ras top`, filled-context load tests, and edge tests that drove the Mac into compression, warning pressure and swap ([VALIDATION.md](VALIDATION.md)). RAS now forecasts what a load does from XNU's own thresholds (cache only, compresses, pressure, swaps) and models LM Studio's engines: llama-server slots, checkpoints and prompt cache; MLX's batched and sequential paths.
 
+Since then: q8_0 KV matched llama.cpp to the MiB; models are assessed at their runtime's default context (LM Studio's setting, Ollama's GPU-memory default or a Modelfile `num_ctx`); `ras llm` lists only inference processes holding memory and recognises LM Studio's MLX engine. `btop-llm` is pushed and `origin/main` fast-forwarded to it.
+
 Next, in order:
 
-1. **KV quantization and settings.** q8_0/q4_0 KV, flash attention off, GGUF contexts above 32k. Detect each runtime's actual settings (Ollama `num_ctx`/`OLLAMA_CONTEXT_LENGTH`, LM Studio per-model config and parallel slots) instead of assuming the defaults.
+1. **Remaining settings.** LM Studio per-model load settings (context, KV quantization, parallel slots) once a saved example exists; q4_0 KV, flash attention off, GGUF contexts above 32k.
 2. **Clean-baseline edge runs.** Repeat the threshold runs after a reboot or once swap is empty, and a wired ramp with idle apps to compress (the compression-at-2:1 stage is modelled but not yet observed in isolation).
-3. **Running-model awareness.** Show the loaded model's measured footprint next to its estimate. Only list inference processes that hold real memory (idle LM Studio helpers show today). Recognise Python-hosted MLX servers without reading arguments.
+3. **Running-model match.** Pair a running engine with the model it serves (without reading arguments) to show measured memory next to the estimate; recognise Python-hosted MLX servers.
 4. **Other Macs.** 8/16/36+ GiB machines, other M-series chips and older macOS versions, for availability, the 2 GiB cache floor and fit.
-5. **Integration.** Merge `btop-llm` into `main` (blocked in the shared checkout; fast-forward by hand) and re-check the menu-bar and desktop panels visually.
+5. **Local checkout.** `~/Ram-Anti-Slop` still has `main` at 860e1ec (merges are blocked in the shared checkout): `git pull --ff-only` there. Re-check the menu-bar and desktop panels visually.
 
 ## Measurement gates
 

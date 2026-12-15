@@ -109,6 +109,24 @@ pub struct Model {
     /// Prefill attention runs in a fused kernel without materialising scores
     /// (LM Studio's own rule: gpt-oss with head_dim 64).
     pub fused_attention: bool,
+    /// Context the runtime loads this model with by default, and where that
+    /// setting came from. Ollama's GPU-memory default is resolved per Mac.
+    #[serde(skip)]
+    pub default_context: Option<(u64, &'static str)>,
+}
+
+/// Context used when neither `--ctx` nor a runtime default is known.
+pub const FALLBACK_CONTEXT: u64 = 8192;
+
+/// Ollama's default context by GPU memory (docs.ollama.com/context-length;
+/// the server logs "vram-based default context"): 4k below 24 GiB, 32k below
+/// 48 GiB, 256k above. On Apple silicon its "VRAM" is Metal's working set.
+fn ollama_default_context(metal: u64) -> u64 {
+    match metal {
+        m if m < 24 * GIB => 4096,
+        m if m < 48 * GIB => 32768,
+        _ => 262_144,
+    }
 }
 
 /// LM Studio's MLX engine: memory beyond weights and KV that its own context fit
@@ -185,6 +203,20 @@ impl Model {
             })
             .sum();
         (elements * kv.bytes_per_32()).div_ceil(32)
+    }
+
+    /// The context this model loads with when the user changes nothing, capped
+    /// at its trained length, and the setting it comes from.
+    pub fn runtime_context(&self, metal: Option<u64>) -> Option<(u64, &'static str)> {
+        let (n, source) = match self.default_context {
+            Some(setting) => setting,
+            None if self.source == "ollama" => (
+                ollama_default_context(metal?),
+                "Ollama's default for this GPU memory",
+            ),
+            None => return None,
+        };
+        Some((self.context_length.map_or(n, |max| n.min(max)), source))
     }
 
     /// Prefill attention scores for one chunk against `context` cached tokens.
@@ -586,6 +618,7 @@ fn gguf_model(
         query_heads: None,
         mlx_path: None,
         fused_attention: false,
+        default_context: None,
     })
 }
 
@@ -771,6 +804,7 @@ fn from_config(dir: &Path, name: String, source: &'static str) -> Result<Model, 
             MlxPath::Sequential
         }),
         fused_attention: model_type.starts_with("gpt_oss") && int("head_dim") == Some(64),
+        default_context: None,
     })
 }
 
@@ -880,15 +914,32 @@ impl Library {
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
             return library;
         };
-        let lmstudio = fs::read(home.join(".lmstudio/settings.json"))
+        // Only the two keys below are read; the file also holds account tokens.
+        let settings = fs::read(home.join(".lmstudio/settings.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice::<Json>(&b).ok())
+            .and_then(|b| serde_json::from_slice::<Json>(&b).ok());
+        let lmstudio = settings
+            .as_ref()
             .and_then(|v| v["downloadsFolder"].as_str().map(PathBuf::from))
             .unwrap_or_else(|| home.join(".lmstudio/models"));
+        // "Default context length" in LM Studio's settings, when set to a value.
+        let context = settings.as_ref().and_then(|v| {
+            let c = &v["defaultContextLength"];
+            (c["type"] == "custom")
+                .then(|| c["value"].as_u64())
+                .flatten()
+                .filter(|&n| n > 0)
+        });
+        let before = library.models.len();
         library.scan(&lmstudio, "lmstudio", 2);
         let legacy = home.join(".cache/lm-studio/models");
         if legacy != lmstudio {
             library.scan(&legacy, "lmstudio", 2);
+        }
+        if let Some(n) = context {
+            for m in &mut library.models[before..] {
+                m.default_context = Some((n, "LM Studio's default context setting"));
+            }
         }
         let ollama = std::env::var_os("OLLAMA_MODELS")
             .map(PathBuf::from)
@@ -998,6 +1049,14 @@ fn ollama_model(root: &Path, manifests: &Path, manifest: &Path) -> Result<Model,
     let mut main = from_gguf(&model, name, "ollama", projector)?;
     main.ubatch = OLLAMA_UBATCH;
     main.slots = 1;
+    // A Modelfile's PARAMETER num_ctx overrides Ollama's default.
+    main.default_context = blob("application/vnd.ollama.image.params")
+        .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() <= 64 << 10))
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<Json>(&b).ok())
+        .and_then(|v| v["num_ctx"].as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| (n, "Modelfile num_ctx"));
     // Ollama loads a manifest's draft (MTP assistant) model alongside, with its own KV.
     if let Some(path) = blob("application/vnd.ollama.image.draft") {
         let draft = gguf_model(&path, String::new(), "ollama", 0, true)?;

@@ -205,9 +205,16 @@ def fill_context(engine, ctx, fill, offset=0):
         chars = 6000 / probe * ctx * fill
     for _ in range(8):
         try:
-            return engine.complete(text(chars, offset), ctx)
+            tokens = engine.complete(text(chars, offset), ctx)
         except TooLong as e:
             chars *= ctx * fill / e.tokens if e.tokens else 0.95
+            continue
+        # Ollama does not reject an over-long prompt: it keeps about half of the
+        # context. Treat a fill far below the target as too long.
+        if isinstance(engine, Ollama) and tokens < 0.75 * ctx * fill:
+            chars *= 0.95
+            continue
+        return tokens
     raise RuntimeError("could not fit the prompt to the context")
 
 

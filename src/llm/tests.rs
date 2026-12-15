@@ -344,6 +344,48 @@ fn ollama_digests_cannot_escape_the_blob_store() {
     );
 }
 
+#[test]
+fn runtime_default_contexts_follow_each_runtimes_settings() {
+    let root = scratch();
+    let manifests = root.join("manifests");
+    let path = manifests.join("registry.ollama.ai/library/m/latest");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::create_dir_all(root.join("blobs")).unwrap();
+    fs::write(root.join("blobs/sha256-ab12"), llama("llama", 32, 8)).unwrap();
+    let layers = r#"{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:ab12"}"#;
+    fs::write(&path, format!(r#"{{"layers":[{layers}]}}"#)).unwrap();
+    let m = ollama_model(&root, &manifests, &path).unwrap();
+    // Ollama's GPU-memory default: 4k below 24 GiB of Metal working set, then 32k, 256k.
+    assert_eq!(m.runtime_context(Some(17 * GIB)).unwrap().0, 4096);
+    assert_eq!(m.runtime_context(Some(30 * GIB)).unwrap().0, 32768);
+    // 256k exceeds the model's trained 131072 tokens.
+    assert_eq!(m.runtime_context(Some(64 * GIB)).unwrap().0, 131072);
+    assert_eq!(m.runtime_context(None), None);
+    // A Modelfile num_ctx wins.
+    fs::write(
+        root.join("blobs/sha256-cd34"),
+        r#"{"num_ctx":16384,"temperature":1}"#,
+    )
+    .unwrap();
+    fs::write(
+        &path,
+        format!(
+            r#"{{"layers":[{layers},{{"mediaType":"application/vnd.ollama.image.params","digest":"sha256:cd34"}}]}}"#
+        ),
+    )
+    .unwrap();
+    let m = ollama_model(&root, &manifests, &path).unwrap();
+    assert_eq!(
+        m.runtime_context(Some(17 * GIB)),
+        Some((16384, "Modelfile num_ctx"))
+    );
+    // Other stores have no default of their own.
+    assert_eq!(
+        model(&llama("llama", 32, 8)).runtime_context(Some(GIB)),
+        None
+    );
+}
+
 /// A Mac with plenty of free memory: `free` GiB free, nothing else reclaimable.
 fn capacity(free: u64, machine: u64, gpu: Option<u64>) -> Capacity {
     let pressure = Pressure {

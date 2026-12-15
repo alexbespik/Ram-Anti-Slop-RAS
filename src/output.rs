@@ -298,7 +298,8 @@ pub fn tokens(n: Option<u64>) -> String {
 
 pub struct LlmView {
     pub library: Library,
-    pub context: u64,
+    /// One context for every model; None: each runtime's default.
+    pub context: Option<u64>,
     pub kv: KvType,
 }
 
@@ -311,6 +312,16 @@ impl LlmView {
         )
     }
 
+    /// The context a model is assessed at and where it came from.
+    pub fn context(&self, m: &Model, metal: Option<u64>) -> (u64, &'static str) {
+        match self.context {
+            Some(n) => (n, "--ctx"),
+            None => m
+                .runtime_context(metal)
+                .unwrap_or((llm::FALLBACK_CONTEXT, "not known: RAS default")),
+        }
+    }
+
     /// Models sorted by weights, each assessed against this snapshot.
     pub fn rows(&self, s: &Snapshot) -> Vec<(&Model, Assessment)> {
         let capacity = Self::capacity(s);
@@ -318,14 +329,19 @@ impl LlmView {
             .library
             .models
             .iter()
-            .map(|m| (m, m.assess(&capacity, self.context, self.kv)))
+            .map(|m| {
+                let (context, _) = self.context(m, capacity.gpu);
+                (m, m.assess(&capacity, context, self.kv))
+            })
             .collect();
         rows.sort_by(|a, b| a.0.weights.cmp(&b.0.weights).then(a.0.name.cmp(&b.0.name)));
         rows
     }
 }
 
-/// Inference runtimes found by process name, largest footprint first.
+/// Inference processes holding a model or using the GPU (by name, or LM Studio's
+/// MLX engine by path), largest footprint first. Idle launchers and helpers,
+/// under 512 MiB and without GPU time (LM Studio's app: 0.27 GiB), are left out.
 pub fn running(s: &Snapshot) -> Vec<(&Process, Option<f64>)> {
     let Some(p) = &s.process else {
         return Vec::new();
@@ -334,7 +350,7 @@ pub fn running(s: &Snapshot) -> Vec<(&Process, Option<f64>)> {
     let mut rows: Vec<_> = p
         .rows
         .iter()
-        .filter(|p| llm::is_inference(&p.name))
+        .filter(|p| p.engine.is_some() || llm::is_inference(&p.name))
         .map(|p| {
             (
                 p,
@@ -342,6 +358,7 @@ pub fn running(s: &Snapshot) -> Vec<(&Process, Option<f64>)> {
                     .map(|c| c.gpu_ms_per_s),
             )
         })
+        .filter(|(p, gpu)| p.footprint >= 512 << 20 || gpu.is_some_and(|ms| ms > 1.0))
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.0.footprint));
     rows
@@ -350,14 +367,14 @@ pub fn running(s: &Snapshot) -> Vec<(&Process, Option<f64>)> {
 fn running_lines(s: &Snapshot) -> Vec<String> {
     let rows = running(s);
     let mut lines = vec![format!(
-        "Running inference processes (matched by name): {}",
+        "Running inference processes holding memory: {}",
         if rows.is_empty() { "none" } else { "" }
     )];
     for (p, gpu) in rows {
         lines.push(format!(
             "  {:>6}  {:<24.24} footprint {:>6} GiB   GPU {:>7} ms/s   CPU {:>6}%",
             p.pid,
-            p.name,
+            p.engine.unwrap_or(&p.name),
             gib(p.footprint),
             number(gpu),
             number(p.cpu_pct)
@@ -369,12 +386,29 @@ fn running_lines(s: &Snapshot) -> Vec<String> {
 pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
     let c = LlmView::capacity(s);
     let b = &s.vm.budget;
+    // Where each assessed context came from, once per distinct setting.
+    let mut contexts: Vec<(&str, u64)> = Vec::new();
+    for m in &view.library.models {
+        let (n, source) = view.context(m, c.gpu);
+        if !contexts.contains(&(source, n)) {
+            contexts.push((source, n));
+        }
+    }
+    let contexts = contexts
+        .iter()
+        .map(|(source, n)| format!("{} {source}", tokens(Some(*n))))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut lines = vec![
         format!(
-            "Local models · context {} · KV {} · pressure {}",
-            tokens(Some(view.context)),
+            "Local models · KV {} · pressure {} · context: {}",
             view.kv.name(),
-            s.vm.pressure.unwrap_or("n/a")
+            s.vm.pressure.unwrap_or("n/a"),
+            if contexts.is_empty() {
+                "none"
+            } else {
+                &contexts
+            }
         ),
         format!(
             "Load GiB before: compression {} · pressure {} · swap {} · apps closed {} (− {} GiB reserve) · Metal working set {}",
@@ -387,10 +421,11 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
         ),
         String::new(),
         format!(
-            "{:<34} {:<5} {:<6} {:>8} {:>6} {:>11} {:>6}  {:<11} {:>6} {:>6}",
+            "{:<34} {:<5} {:<6} {:>5} {:>8} {:>6} {:>11} {:>6}  {:<11} {:>6} {:>6}",
             "Model",
             "Store",
             "Quant",
+            "Ctx",
             "Weights",
             "KV",
             "Need GiB",
@@ -425,10 +460,11 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
             other => other,
         };
         lines.push(format!(
-            "{:<34.34} {:<5} {:<6.6} {:>8} {:>6} {:>11} {:>6}  {:<11} {:>6} {:>6} {marks}",
+            "{:<34.34} {:<5} {:<6.6} {:>5} {:>8} {:>6} {:>11} {:>6}  {:<11} {:>6} {:>6} {marks}",
             m.name,
             source,
             m.quant.as_deref().unwrap_or("?"),
+            tokens(Some(a.need.context)),
             gib(m.weights),
             a.need.kv.map_or_else(|| "?".into(), gib),
             format!("{}–{}", gib(a.need.low), gib(a.need.high)),
@@ -450,7 +486,7 @@ pub fn llm_lines(s: &Snapshot, view: &LlmView) -> Vec<String> {
     lines.push(String::new());
     lines.extend(running_lines(s));
     lines.push(
-        "Need = weights + KV + overhead right after filling the context. +grow = what the runtime adds over later turns and conversations (prompt caches, checkpoints). If loaded = macOS's response to need high + grow now, from its own compressor thresholds: fits now (free memory and file cache), compresses (idle apps, normal pressure), pressure (warning), swaps N GiB (close apps first). ctx now = largest context that keeps pressure normal without swap; best = with other apps closed. Running models are already in use. Estimates, not guarantees."
+        "Ctx = the context each runtime loads the model with unless you change it (LM Studio's default context setting; Ollama's default for this Mac's GPU memory or a Modelfile num_ctx; 8k when unknown); --ctx sets one for all. Need = weights + KV + overhead right after filling the context. +grow = what the runtime adds over later turns and conversations (prompt caches, checkpoints). If loaded = macOS's response to need high + grow now, from its own compressor thresholds: fits now (free memory and file cache), compresses (idle apps, normal pressure), pressure (warning), swaps N GiB (close apps first). ctx now = largest context that keeps pressure normal without swap; best = with other apps closed. Running models are already in use. Estimates, not guarantees."
             .into(),
     );
     lines
@@ -461,6 +497,7 @@ struct LlmModel<'a> {
     #[serde(flatten)]
     model: &'a Model,
     kv_layout: Option<&'static str>,
+    context_source: &'static str,
     #[serde(flatten)]
     assessment: Assessment,
 }
@@ -478,7 +515,8 @@ struct RunningJson<'a> {
 #[derive(Serialize)]
 struct LlmJson<'a> {
     timestamp_ms: u64,
-    context: u64,
+    /// The `--ctx` override; null: each model's runtime default (`need.context`).
+    context: Option<u64>,
     kv_type: KvType,
     capacity: Capacity,
     available: u64,
@@ -508,6 +546,9 @@ pub fn llm_json(out: &mut impl Write, s: &Snapshot, view: &LlmView) -> io::Resul
                 .map(|(model, assessment)| LlmModel {
                     model,
                     kv_layout: model.layers.as_ref().err().copied(),
+                    context_source: view
+                        .context(model, s.silicon.as_ref().and_then(|x| x.metal_bytes))
+                        .1,
                     assessment,
                 })
                 .collect(),

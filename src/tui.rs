@@ -10,7 +10,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ras::{
-    llm::{KvType, Verdict},
+    llm::{FALLBACK_CONTEXT, KvType, Verdict},
     monitor::{Monitor, Snapshot},
 };
 use std::{
@@ -757,7 +757,9 @@ impl Dashboard {
         let at = |n: Option<u64>| n.map_or_else(|| "–".into(), gib);
         let extra = format!(
             "ctx {} {} · load before compress {} · swap {} · apps closed {} · Metal {} GiB",
-            tokens(Some(self.llm.context)),
+            self.llm
+                .context
+                .map_or_else(|| "defaults".into(), |n| tokens(Some(n))),
             self.llm.kv.name(),
             at(cap.onsets.compression_at),
             at(cap.onsets.swap_at),
@@ -765,7 +767,10 @@ impl Dashboard {
             cap.gpu.map_or_else(|| "n/a".into(), gib)
         );
         c.frame(r, "llm", &extra, Color::Cyan);
-        c.footer(r, "● running · * caveat · ±/k ctx/KV · l hide · ras llm");
+        c.footer(
+            r,
+            "● running · * caveat · ±/0/k ctx/defaults/KV · l hide · ras llm",
+        );
         let inner = r.inner();
         let mut row = 0;
         for (p, gpu) in running(s).into_iter().take(inner.h) {
@@ -774,7 +779,10 @@ impl Dashboard {
                 row,
                 &[
                     ("● ", fg(Color::Cyan)),
-                    (&format!("{:<20.20}", p.name), fg(VALUE)),
+                    (
+                        &format!("{:<20.20}", p.engine.unwrap_or(&p.name)),
+                        fg(VALUE),
+                    ),
                     (&format!(" pid {:<7}", p.pid), fg(LABEL)),
                     ("footprint ", fg(LABEL)),
                     (&gib(p.footprint), fg(VALUE)),
@@ -800,12 +808,12 @@ impl Dashboard {
             );
             return;
         }
-        let name_w = inner.w.saturating_sub(64).clamp(12, 60);
+        let name_w = inner.w.saturating_sub(70).clamp(12, 60);
         // The header only pays off when at least two models fit below it.
         if left >= 3 {
             let header = format!(
-                "{:<name_w$} {:<7} {:>7} {:>13}  {:>6} {:<10} {:>6} {:>6}",
-                "model", "quant", "weights", "need GiB", "+grow", "fit", "ctx now", "best"
+                "{:<name_w$} {:<7} {:>5} {:>7} {:>13}  {:>6} {:<10} {:>6} {:>6}",
+                "model", "quant", "ctx", "weights", "need GiB", "+grow", "fit", "ctx now", "best"
             );
             c.spans(inner, row, &[(&header, fg(LABEL))]);
             row += 1;
@@ -831,6 +839,7 @@ impl Dashboard {
                         &format!("{:<7.7} ", m.quant.as_deref().unwrap_or("?")),
                         fg(LABEL),
                     ),
+                    (&format!("{:>5} ", tokens(Some(a.need.context))), fg(LABEL)),
                     (&format!("{:>7} ", gib(m.weights)), fg(VALUE)),
                     (
                         &format!(
@@ -951,7 +960,7 @@ impl Dashboard {
         );
         let mib = |n: u64| format!("{:.1}M", n as f64 / 1048576.);
         for (i, p) in rows.iter().skip(self.offset).take(visible).enumerate() {
-            let llm = ras::llm::is_inference(&p.name);
+            let llm = p.engine.is_some() || ras::llm::is_inference(&p.name);
             let cpu = p.cpu_pct.unwrap_or(0.);
             c.spans(
                 inner,
@@ -1007,9 +1016,14 @@ impl Dashboard {
             KeyCode::Char('/') | KeyCode::Char('f') => self.typing = true,
             KeyCode::Char('l') => self.show_llm = !self.show_llm,
             KeyCode::Char('+') | KeyCode::Char('=') => {
-                self.llm.context = (self.llm.context * 2).min(1 << 20)
+                let n = self.llm.context.unwrap_or(FALLBACK_CONTEXT);
+                self.llm.context = Some((n * 2).min(1 << 20))
             }
-            KeyCode::Char('-') => self.llm.context = (self.llm.context / 2).max(256),
+            KeyCode::Char('-') => {
+                let n = self.llm.context.unwrap_or(FALLBACK_CONTEXT);
+                self.llm.context = Some((n / 2).max(256))
+            }
+            KeyCode::Char('0') => self.llm.context = None,
             KeyCode::Char('k') => {
                 self.llm.kv = match self.llm.kv {
                     KvType::F16 => KvType::Q8_0,

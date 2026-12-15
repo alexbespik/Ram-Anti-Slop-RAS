@@ -69,11 +69,17 @@ The *predicted* column is the current formula. Rows marked *fitted* informed tha
 
 btop counts inactive anonymous memory as available and leaves out the compressor (1.30 GiB). Those pages hold app data and must be compressed or swapped before reuse, so RAS counts them as used. Against Activity Monitor's documented formula (memory used = app memory + wired + compressed, from `vm_stat` read alongside): 6.84 GiB vs RAS 7.63 GiB. RAS adds the 0.83 GiB of pages no VM category claims (the signed residual), which are not reclaimable either. `memory_pressure` reported 81–82% free (its ANC share) at the same time. Activity Monitor's own window could not be read: it opened without a window on the visible desktop.
 
+### Quantized KV cache, default contexts, running engines
+
+- **q8_0 KV (Ollama 0.31, flash attention on, 32k, filled 32,275 and 31,710 tokens).** llama.cpp logged 952 MiB (Qwen2.5-Coder 7B) and 2,176 MiB (Llama 3.1 8B) of KV; RAS's q8_0 estimate (34 bytes per 32 values) is the same to the MiB. Peaks: 7.92 and 11.64 GiB. Of that, 1.86 and 4.26 GiB were prompt cache from refused attempts (below), leaving 6.06 vs predicted high 6.18 and 7.38 vs 7.55.
+- **Ollama cuts over-long prompts silently.** It keeps about half the context: the first q8_0 run filled only 16,386 of 32,768 tokens and returned no error. The harness now treats a fill under 75% of the target as too long and retries shorter. Each retry left a saved state in the prompt cache: another live example of growth.
+- **Default contexts.** LM Studio's *Default context length* here is 8,192. Ollama logged `vram-based default context total_vram=17.8 GiB default_num_ctx=4096`, matching its documented 4k rule below 24 GiB; RAS now assesses Ollama models at 4k unless `--ctx` is given. The shell's `OLLAMA_CONTEXT_LENGTH=32768` applies only to an `ollama serve` started from that shell. The Ollama app is launched without it, and RAS does not read other processes' environments.
+- **LM Studio's MLX engine is recognised.** With LFM2.5 loaded, `ras llm` listed "LM Studio MLX engine", footprint 1.62 GiB, found by the path of LM Studio's bundled `node`. After unloading, only LM Studio's own app (0.27 GiB) remained, now hidden below the 512 MiB threshold.
+
 ### Not covered yet
 
-- Contexts above 32k for GGUF; KV quantization (q8_0/q4_0) and flash attention off.
+- Contexts above 32k for GGUF; q4_0 KV and flash attention off.
 - gemma-4-26B could not be loaded under LM Studio's default guardrail.
-- Running models' measured footprint next to their estimate in `ras llm`.
 - A swap-free baseline for every run: earlier runs' swap was still in use.
 - Other Macs, other macOS builds; the 2 GiB cache floor is from this Mac only.
 

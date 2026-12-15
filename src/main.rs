@@ -27,7 +27,7 @@ Usage: ras [command] [options]
   --json              JSON lines; includes process names/PIDs unless scoped
   --explain           Memory formulas and source guide
   --reserve GiB       Planning margin (default 3, minimum 0)
-  --ctx TOKENS        Context for llm and top estimates (default 8192)
+  --ctx TOKENS        One context for llm and top estimates (default: each runtime's own)
   --kv f16|q8_0|q4_0  KV cache element type (default f16)
   --watch seconds     Refresh interval (0.1 to 86400 seconds)
   --count N           Stop after N watch samples
@@ -57,7 +57,7 @@ struct Options {
     reserve: u64,
     interval: Option<Duration>,
     count: Option<u64>,
-    context: u64,
+    context: Option<u64>,
     kv: KvType,
     paths: Vec<PathBuf>,
 }
@@ -191,7 +191,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         reserve,
         interval,
         count,
-        context: context.unwrap_or(8192),
+        context,
         kv: kv.unwrap_or(KvType::F16),
         paths,
     })

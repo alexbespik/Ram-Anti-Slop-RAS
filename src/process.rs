@@ -2,7 +2,7 @@ use mach2::mach_time::{mach_absolute_time, mach_timebase_info};
 use serde::Serialize;
 use std::{cmp::Reverse, collections::HashMap, mem::MaybeUninit};
 
-pub const GUIDE: &str = "Processes: private SDK libproc (proc_listallpids, proc_pid_rusage, proc_name) supplies per-PID accounting without task ports. Probe rusage v6 on self, otherwise v0. Rows are live, readable tasks; skipped counts enumerated PIDs denied, exited or missing a name. A failed enumeration has skipped=null. The list and names are not atomic; OS names may be truncated, controls replaced. Measured footprint = ri_phys_footprint (task ledger charge including compressed memory), rss = ri_resident_size (resident bytes, can include shared mappings), both bytes. Neither sums to host RAM. CPU % = 100 × change in user + system Mach ticks divided by elapsed mach_absolute_time ticks for that PID, excluding children; 100% is one core. First observation, PID reuse (start time changed), reset or missing interval: n/a. interval_s uses the public Mach timebase. energy_nj is XNU's estimated cumulative CPU energy attributed to the task (v6, not device power); zero is ambiguous on unsupported kernels and omitted. Average mW = change in nJ / interval_s / 1e6. Human table: up to 15 largest footprints; JSON: all readable rows.";
+pub const GUIDE: &str = "Processes: private SDK libproc (proc_listallpids, proc_pid_rusage, proc_name) supplies per-PID accounting without task ports. proc_pidpath is read only for processes named node, to recognise LM Studio's bundled MLX engine; arguments and environments are never read. Probe rusage v6 on self, otherwise v0. Rows are live, readable tasks; skipped counts enumerated PIDs denied, exited or missing a name. A failed enumeration has skipped=null. The list and names are not atomic; OS names may be truncated, controls replaced. Measured footprint = ri_phys_footprint (task ledger charge including compressed memory), rss = ri_resident_size (resident bytes, can include shared mappings), both bytes. Neither sums to host RAM. CPU % = 100 × change in user + system Mach ticks divided by elapsed mach_absolute_time ticks for that PID, excluding children; 100% is one core. First observation, PID reuse (start time changed), reset or missing interval: n/a. interval_s uses the public Mach timebase. energy_nj is XNU's estimated cumulative CPU energy attributed to the task (v6, not device power); zero is ambiguous on unsupported kernels and omitted. Average mW = change in nJ / interval_s / 1e6. Human table: up to 15 largest footprints; JSON: all readable rows.";
 
 #[derive(Serialize)]
 pub struct Process {
@@ -14,6 +14,24 @@ pub struct Process {
     pub rss: u64,
     pub energy_nj: Option<u64>,
     pub cpu_mw: Option<f64>,
+    /// Inference runtime recognised from the executable path when the name is
+    /// generic (LM Studio runs its MLX engine in its own bundled `node`).
+    pub engine: Option<&'static str>,
+}
+
+/// Executable path of a `node` process, read only to recognise LM Studio's MLX
+/// engine (`~/.lmstudio/.internal/utils/node`). Arguments are never read.
+fn engine(pid: i32, name: &str) -> Option<&'static str> {
+    if name != "node" {
+        return None;
+    }
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the advertised capacity is exactly the writable array size.
+    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    let path = path.get(..usize::try_from(len).ok()?)?;
+    path.windows(b"/.lmstudio/".len())
+        .any(|w| w == b"/.lmstudio/")
+        .then_some("LM Studio MLX engine")
 }
 
 #[derive(Default, Serialize)]
@@ -169,6 +187,7 @@ impl Collector {
             });
             rows.push(Process {
                 pid,
+                engine: engine(pid, &name),
                 name,
                 cpu_pct,
                 interval_s,
